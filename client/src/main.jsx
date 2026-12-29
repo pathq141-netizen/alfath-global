@@ -130,6 +130,35 @@ function App() {
   const callDragRef = useRef(null);
   const remoteAudioRef = useRef(null);
   const remoteVideoRef = useRef(null);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+
+  async function playRemoteAudio(stream) {
+    const audio = remoteAudioRef.current;
+    if (!audio || !stream) return;
+
+    if (audio.srcObject !== stream) audio.srcObject = stream;
+
+    try {
+      await audio.play();
+      setAudioBlocked(false);
+    } catch (error) {
+      console.warn('Remote audio playback blocked:', error);
+      setAudioBlocked(true);
+    }
+  }
+
+  async function enableRemoteAudio() {
+    const audio = remoteAudioRef.current;
+    if (!audio) return;
+
+    try {
+      await audio.play();
+      setAudioBlocked(false);
+    } catch (error) {
+      console.warn('Manual audio playback failed:', error);
+      setAudioBlocked(true);
+    }
+  }
   const localVideoRef = useRef(null);
   const attachmentInputRef = useRef(null);
   const recorderRef = useRef(null);
@@ -160,6 +189,7 @@ function App() {
     stopCallMedia();
     setCall(null); setCallError(''); setMuted(false); setCameraOff(false);
     setCallMinimized(false);
+    setAudioBlocked(false);
   }
 
   async function getCallMedia(mode) {
@@ -189,13 +219,34 @@ function App() {
       if (event.candidate) socketRef.current?.emit('call:ice', { callId, candidate: event.candidate });
     };
     peer.ontrack = event => {
-      const stream = event.streams[0];
-      if (remoteVideoRef.current) remoteVideoRef.current.srcObject = stream;
-      if (remoteAudioRef.current) remoteAudioRef.current.srcObject = stream;
+      const stream = event.streams[0] || new MediaStream([event.track]);
+
+      if (remoteVideoRef.current) {
+        remoteVideoRef.current.srcObject = stream;
+      }
+
+      if (event.track.kind === 'audio') {
+        playRemoteAudio(stream);
+        event.track.onunmute = () => playRemoteAudio(stream);
+      }
     };
     peer.onconnectionstatechange = () => {
-      if (['failed', 'disconnected'].includes(peer.connectionState)) {
-        setCallError('Koneksi panggilan terputus. Coba akhiri lalu hubungi kembali.');
+      const state = peer.connectionState;
+
+      if (state === 'connected') {
+        setCall(previous => previous && previous.callId === callId
+          ? { ...previous, status: 'active' }
+          : previous);
+        setCallError('');
+      } else if (['failed', 'disconnected'].includes(state)) {
+        setCall(previous => previous && previous.callId === callId
+          ? { ...previous, status: 'connecting' }
+          : previous);
+        setCallError(
+          state === 'failed'
+            ? 'Koneksi panggilan gagal. Coba hubungi kembali.'
+            : 'Koneksi panggilan terputus. Sedang menunggu koneksi kembali.'
+        );
       }
     };
     return peer;
@@ -299,7 +350,7 @@ function App() {
         await Promise.all(pendingIceRef.current.map(candidate => peer.addIceCandidate(new RTCIceCandidate(candidate))));
         pendingIceRef.current = [];
         socket.emit('call:answer', { callId: data.callId, answer });
-        setCall(previous => previous ? { ...previous, status: 'active' } : previous);
+
       } catch (error) { setCallError(error.message); }
     });
     socket.on('call:answer', async data => {
@@ -308,7 +359,7 @@ function App() {
           await peerRef.current.setRemoteDescription(new RTCSessionDescription(data.answer));
           await Promise.all(pendingIceRef.current.map(candidate => peerRef.current.addIceCandidate(new RTCIceCandidate(candidate))));
           pendingIceRef.current = [];
-          setCall(previous => previous ? { ...previous, status: 'active' } : previous);
+
         }
       } catch (error) { setCallError(error.message); }
     });
@@ -1453,7 +1504,23 @@ function App() {
               <video ref={localVideoRef} autoPlay muted playsInline style={{width:'min(32%,220px)',minWidth:150,background:'#000',borderRadius:14}} />
             </div>
           )}
-          <audio ref={remoteAudioRef} autoPlay />
+          <audio ref={remoteAudioRef} autoPlay playsInline />
+          {audioBlocked && (
+            <button
+              onClick={enableRemoteAudio}
+              style={{
+                padding: '12px 20px',
+                marginTop: 10,
+                border: 0,
+                borderRadius: 24,
+                background: '#16865b',
+                color: '#fff',
+                fontWeight: 700
+              }}
+            >
+              Aktifkan Suara
+            </button>
+          )}
           {callError && <p style={{color:'#ffd3d3',textAlign:'center'}}>{callError}</p>}
           <div style={{display:'flex',gap:10,marginTop:14,flexWrap:'wrap',justifyContent:'center'}}>
             {call.direction === 'incoming' && call.status === 'ringing' ? (
