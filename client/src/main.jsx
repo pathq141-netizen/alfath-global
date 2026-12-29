@@ -965,6 +965,30 @@ function App() {
             <div className="datepill">Percakapan pribadi</div>
 
             <div style={{
+              background: '#dbeafe',
+              color: '#111',
+              padding: 10,
+              borderRadius: 8,
+              margin: '8px 0'
+            }}>
+              <strong>TES GAMBAR LANGSUNG</strong>
+              <img
+                src="https://alfath-global.kiospanel.my.id/uploads/42a0edb8-bdf1-41dd-b443-94f4b541206f.png?test=direct"
+                alt="TES GAMBAR GAGAL"
+                onLoad={() => console.log('TES GAMBAR LANGSUNG BERHASIL')}
+                onError={() => console.log('TES GAMBAR LANGSUNG GAGAL')}
+                style={{
+                  display: 'block',
+                  maxWidth: '100%',
+                  maxHeight: 180,
+                  border: '3px solid orange',
+                  borderRadius: 8,
+                  marginTop: 8
+                }}
+              />
+            </div>
+
+            <div style={{
               background: '#fff3cd',
               color: '#222',
               padding: 10,
