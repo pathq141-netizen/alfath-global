@@ -1031,7 +1031,7 @@ function App() {
                     )}
 
                     {message.attachment_url && message.message_type === 'image' && (
-                      <img src={message.attachment_url} alt="Lampiran foto" loading="lazy" style={{display:'block',maxWidth:'100%',maxHeight:320,borderRadius:10,marginBottom:6}} />
+                      <img src={`${message.attachment_url}${message.attachment_url.includes("?") ? "&" : "?"}v=${encodeURIComponent(message.id || message.created_at || "1")}`} alt="Lampiran foto" loading="lazy" style={{display:'block',maxWidth:'100%',maxHeight:320,borderRadius:10,marginBottom:6}} />
                     )}
                     {message.attachment_url && message.message_type === 'video' && (
                       <video src={message.attachment_url} controls playsInline style={{display:'block',maxWidth:'100%',maxHeight:320,borderRadius:10,marginBottom:6}} />
