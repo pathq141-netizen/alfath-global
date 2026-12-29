@@ -126,6 +126,8 @@ function App() {
   const [muted, setMuted] = useState(false);
   const [cameraOff, setCameraOff] = useState(false);
   const [callMinimized, setCallMinimized] = useState(false);
+  const [callPosition, setCallPosition] = useState(null);
+  const callDragRef = useRef(null);
   const remoteAudioRef = useRef(null);
   const remoteVideoRef = useRef(null);
   const localVideoRef = useRef(null);
@@ -244,19 +246,39 @@ function App() {
     socketRef.current = socket;
     socket.on('connect_error', error => setCallError(error.message === 'UNAUTHORIZED' ? 'Sesi panggilan berakhir. Login ulang.' : 'Server panggilan tidak dapat dihubungi.'));
     socket.on('call:incoming', data => {
-      if (callRef.current || peerRef.current) {
-        socket.emit('call:reject', { callId: data.callId });
-        return;
-      }
+      // Jangan menolak panggilan atas nama perangkat lain.
+      if (callRef.current || peerRef.current) return;
+
       setCallError('');
-      setCall({ callId: data.callId, mode: data.mode, status: 'ringing', direction: 'incoming', name: data.username, username: data.username });
+      setCall({
+        callId: data.callId,
+        mode: data.mode,
+        status: 'ringing',
+        direction: 'incoming',
+        name: data.username,
+        username: data.username
+      });
       setCallMinimized(false);
+    });
+
+    socket.on('call:claimed', data => {
+      if (callRef.current?.callId === data.callId) {
+        finishCall(false);
+      }
     });
     socket.on('call:ringing', () => setCall(previous => previous ? { ...previous, status: 'ringing' } : previous));
     socket.on('call:busy', data => { finishCall(false); setCallError(data.message || 'Pengguna sedang dalam panggilan lain.'); });
     socket.on('call:unavailable', data => { finishCall(false); setCallError(data.message || 'Pengguna sedang tidak online.'); });
     socket.on('call:rejected', () => { finishCall(false); setCallError('Panggilan ditolak.'); });
-    socket.on('call:ended', () => finishCall(false));
+    socket.on('call:ended', data => {
+      finishCall(false);
+
+      if (data?.reason === 'timeout') {
+        setCallError('Panggilan tidak dijawab.');
+      } else if (data?.reason === 'disconnect') {
+        setCallError('Panggilan berakhir karena koneksi terputus.');
+      }
+    });
     socket.on('call:accepted', async data => {
       try {
         if (!callRef.current || callRef.current.callId !== data.callId) return;
@@ -292,8 +314,19 @@ function App() {
     });
     socket.on('call:ice', async data => {
       try {
-        if (!peerRef.current?.remoteDescription) pendingIceRef.current.push(data.candidate);
-        else await peerRef.current.addIceCandidate(new RTCIceCandidate(data.candidate));
+        if (
+          !callRef.current ||
+          callRef.current.callId !== data.callId
+        ) return;
+
+        // Candidate bisa tiba sebelum RTCPeerConnection dibuat.
+        if (!peerRef.current || !peerRef.current.remoteDescription) {
+          pendingIceRef.current.push(data.candidate);
+        } else {
+          await peerRef.current.addIceCandidate(
+            new RTCIceCandidate(data.candidate)
+          );
+        }
       } catch {}
     });
     return () => { socket.disconnect(); socketRef.current = null; stopCallMedia(); };
@@ -1347,7 +1380,11 @@ function App() {
 
       {call && (
         <div style={{
-          position: 'fixed', inset: callMinimized ? 'auto 12px 78px auto' : 0,
+          position: 'fixed',
+          top: callMinimized ? (callPosition ? callPosition.y : 'auto') : 0,
+          right: callMinimized ? (callPosition ? 'auto' : 12) : 'auto',
+          bottom: callMinimized ? (callPosition ? 'auto' : 78) : 'auto',
+          left: callMinimized ? (callPosition ? callPosition.x : 'auto') : 0,
           zIndex: 9999, width: callMinimized ? 260 : '100%',
           maxWidth: callMinimized ? 260 : 'none', height: callMinimized ? 'auto' : '100%',
           minHeight: callMinimized ? 76 : '100%', background: callMinimized ? '#10251d' : 'rgba(5,18,13,.97)',
@@ -1359,7 +1396,52 @@ function App() {
             position: 'absolute', right: 16, top: 16, border: 0, borderRadius: 9,
             padding: 10, background: '#244b3a', color: '#fff'
           }}>{callMinimized ? 'Perbesar' : 'Minimalkan'}</button>
-          <div style={{fontSize: callMinimized ? 15 : 25, fontWeight: 700, marginBottom: 8}}>
+          <div
+            onPointerDown={event => {
+              if (!callMinimized || event.button !== 0) return;
+              const rect = event.currentTarget.parentElement.getBoundingClientRect();
+              callDragRef.current = {
+                pointerId: event.pointerId,
+                startX: event.clientX,
+                startY: event.clientY,
+                left: rect.left,
+                top: rect.top,
+                width: rect.width,
+                height: rect.height
+              };
+              setCallPosition({x: rect.left, y: rect.top});
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={event => {
+              const drag = callDragRef.current;
+              if (!drag || drag.pointerId !== event.pointerId) return;
+              const maxX = Math.max(0, window.innerWidth - drag.width);
+              const maxY = Math.max(0, window.innerHeight - drag.height);
+              setCallPosition({
+                x: Math.min(maxX, Math.max(0, drag.left + event.clientX - drag.startX)),
+                y: Math.min(maxY, Math.max(0, drag.top + event.clientY - drag.startY))
+              });
+            }}
+            onPointerUp={event => {
+              if (callDragRef.current?.pointerId === event.pointerId) {
+                callDragRef.current = null;
+                if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                  event.currentTarget.releasePointerCapture(event.pointerId);
+                }
+              }
+            }}
+            onPointerCancel={() => { callDragRef.current = null; }}
+            style={{
+              width: '100%',
+              paddingRight: callMinimized ? 75 : 0,
+              fontSize: callMinimized ? 15 : 25,
+              fontWeight: 700,
+              marginBottom: 8,
+              touchAction: callMinimized ? 'none' : 'auto',
+              userSelect: 'none',
+              cursor: callMinimized ? 'grab' : 'default'
+            }}
+          >
             {call.mode === 'video' ? 'Panggilan video' : 'Panggilan suara'}
           </div>
           <div style={{fontSize: callMinimized ? 12 : 18, opacity: .8, marginBottom: 12}}>

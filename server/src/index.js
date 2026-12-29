@@ -837,51 +837,228 @@ io.use(async (socket, next) => {
   } catch (error) { next(new Error('AUTH_FAILED')); }
 });
 
+
+function clearCall(call, notifyEvent = null, extra = {}) {
+  if (!call) return;
+
+  clearTimeout(call.timeout);
+
+  if (notifyEvent) {
+    io.to(`user:${call.from}`).emit(notifyEvent, {
+      callId: call.id,
+      ...extra
+    });
+
+    io.to(`user:${call.to}`).emit(notifyEvent, {
+      callId: call.id,
+      ...extra
+    });
+  }
+
+  if (activeCalls.get(call.from) === call) {
+    activeCalls.delete(call.from);
+  }
+
+  if (activeCalls.get(call.to) === call) {
+    activeCalls.delete(call.to);
+  }
+}
+
 io.on('connection', socket => {
   const uid = socket.user.id;
+
   socketUsers.set(socket.id, uid);
-  if (!onlineUsers.has(uid)) onlineUsers.set(uid, new Set());
+
+  if (!onlineUsers.has(uid)) {
+    onlineUsers.set(uid, new Set());
+  }
+
   onlineUsers.get(uid).add(socket.id);
   socket.join(`user:${uid}`);
 
   socket.on('call:invite', payload => {
     const { to, mode, callId } = payload || {};
-    if (!validUUID(to) || to === uid || !['audio', 'video'].includes(mode) || typeof callId !== 'string') return;
-    if (activeCalls.has(uid)) { socket.emit('call:busy', { callId, message: 'Kamu sedang dalam panggilan lain.' }); return; }
-    if (activeCalls.has(to)) { socket.emit('call:busy', { callId, message: 'Pengguna sedang dalam panggilan lain. Silakan coba lagi nanti.' }); return; }
-    if (!onlineUsers.has(to) || onlineUsers.get(to).size === 0) { socket.emit('call:unavailable', { callId, message: 'Pengguna sedang tidak online.' }); return; }
-    const call = { id: callId, from: uid, to, mode, status: 'ringing' };
-    activeCalls.set(uid, call); activeCalls.set(to, call);
-    io.to(`user:${to}`).emit('call:incoming', { callId, from: uid, username: socket.user.username, mode });
+
+    if (
+      !validUUID(to) ||
+      to === uid ||
+      !['audio', 'video'].includes(mode) ||
+      !validUUID(callId)
+    ) return;
+
+    if (activeCalls.has(uid)) {
+      socket.emit('call:busy', {
+        callId,
+        message: 'Kamu sedang dalam panggilan lain.'
+      });
+      return;
+    }
+
+    if (activeCalls.has(to)) {
+      socket.emit('call:busy', {
+        callId,
+        message: 'Pengguna sedang dalam panggilan lain. Silakan coba lagi nanti.'
+      });
+      return;
+    }
+
+    if (!onlineUsers.has(to) || onlineUsers.get(to).size === 0) {
+      socket.emit('call:unavailable', {
+        callId,
+        message: 'Pengguna sedang tidak online.'
+      });
+      return;
+    }
+
+    const call = {
+      id: callId,
+      from: uid,
+      to,
+      fromSocketId: socket.id,
+      toSocketId: null,
+      mode,
+      status: 'ringing',
+      timeout: null
+    };
+
+    activeCalls.set(uid, call);
+    activeCalls.set(to, call);
+
+    call.timeout = setTimeout(() => {
+      if (activeCalls.get(uid) !== call) return;
+
+      clearCall(call, 'call:ended', {
+        reason: 'timeout',
+        message: 'Panggilan tidak dijawab.'
+      });
+    }, 45000);
+
+    io.to(`user:${to}`).emit('call:incoming', {
+      callId,
+      from: uid,
+      username: socket.user.username,
+      mode
+    });
+
     socket.emit('call:ringing', { callId });
   });
 
   socket.on('call:accept', ({ callId } = {}) => {
     const call = activeCalls.get(uid);
-    if (!call || call.id !== callId || call.to !== uid) return;
-    call.status = 'accepted'; io.to(`user:${call.from}`).emit('call:accepted', { callId });
+
+    if (
+      !call ||
+      call.id !== callId ||
+      call.to !== uid ||
+      call.status !== 'ringing'
+    ) return;
+
+    clearTimeout(call.timeout);
+    call.timeout = null;
+    call.status = 'accepted';
+    call.toSocketId = socket.id;
+
+    // Beri tahu perangkat penerima lainnya bahwa panggilan sudah diangkat.
+    socket.to(`user:${uid}`).emit('call:claimed', { callId });
+
+    // Hanya socket pemanggil yang menerima notifikasi accepted.
+    io.to(call.fromSocketId).emit('call:accepted', { callId });
   });
+
   socket.on('call:reject', ({ callId } = {}) => {
-    const call = activeCalls.get(uid); if (!call || call.id !== callId || call.to !== uid) return;
-    io.to(`user:${call.from}`).emit('call:rejected', { callId }); activeCalls.delete(call.from); activeCalls.delete(call.to);
+    const call = activeCalls.get(uid);
+
+    if (
+      !call ||
+      call.id !== callId ||
+      call.to !== uid ||
+      call.status !== 'ringing'
+    ) return;
+
+    clearCall(call, 'call:rejected');
   });
-  for (const event of ['call:offer','call:answer','call:ice']) {
+
+  for (const event of ['call:offer', 'call:answer', 'call:ice']) {
     socket.on(event, payload => {
-      const call = activeCalls.get(uid); if (!call || call.id !== payload?.callId || call.status !== 'accepted') return;
-      const other = call.from === uid ? call.to : call.from;
-      io.to(`user:${other}`).emit(event, { callId: payload.callId, ...(event === 'call:ice' ? { candidate: payload.candidate } : event === 'call:offer' ? { offer: payload.offer } : { answer: payload.answer }), from: uid });
+      const call = activeCalls.get(uid);
+
+      if (
+        !call ||
+        call.id !== payload?.callId ||
+        call.status !== 'accepted'
+      ) return;
+
+      const isCaller =
+        uid === call.from && socket.id === call.fromSocketId;
+
+      const isReceiver =
+        uid === call.to && socket.id === call.toSocketId;
+
+      // Offer hanya dari pemanggil, answer hanya dari penerima.
+      if (event === 'call:offer' && !isCaller) return;
+      if (event === 'call:answer' && !isReceiver) return;
+
+      // ICE boleh dikirim kedua pihak, tetapi hanya dari socket aktif.
+      if (event === 'call:ice' && !isCaller && !isReceiver) return;
+
+      const targetSocketId = isCaller
+        ? call.toSocketId
+        : call.fromSocketId;
+
+      if (!targetSocketId) return;
+
+      io.to(targetSocketId).emit(event, {
+        callId: payload.callId,
+        ...(event === 'call:ice'
+          ? { candidate: payload.candidate }
+          : event === 'call:offer'
+            ? { offer: payload.offer }
+            : { answer: payload.answer }),
+        from: uid
+      });
     });
   }
+
   socket.on('call:end', ({ callId } = {}) => {
-    const call = activeCalls.get(uid); if (!call || call.id !== callId) return;
-    const other = call.from === uid ? call.to : call.from;
-    io.to(`user:${other}`).emit('call:ended', { callId }); activeCalls.delete(call.from); activeCalls.delete(call.to);
+    const call = activeCalls.get(uid);
+
+    if (
+      !call ||
+      call.id !== callId ||
+      (socket.id !== call.fromSocketId && socket.id !== call.toSocketId)
+    ) return;
+
+    clearCall(call, 'call:ended');
   });
+
   socket.on('disconnect', () => {
     socketUsers.delete(socket.id);
-    const set = onlineUsers.get(uid); if (set) { set.delete(socket.id); if (!set.size) onlineUsers.delete(uid); }
+
+    // Akhiri panggilan jika socket yang menjalankan WebRTC terputus.
     const call = activeCalls.get(uid);
-    if (call) { const other = call.from === uid ? call.to : call.from; io.to(`user:${other}`).emit('call:ended', { callId: call.id }); activeCalls.delete(call.from); activeCalls.delete(call.to); }
+
+    if (
+      call &&
+      (
+        call.fromSocketId === socket.id ||
+        call.toSocketId === socket.id
+      )
+    ) {
+      clearCall(call, 'call:ended', {
+        reason: 'disconnect'
+      });
+    }
+
+    // Status online akun baru dihapus jika semua socket sudah terputus.
+    const set = onlineUsers.get(uid);
+
+    if (set) {
+      set.delete(socket.id);
+
+      if (set.size === 0) {
+        onlineUsers.delete(uid);
+      }
+    }
   });
 });
 
