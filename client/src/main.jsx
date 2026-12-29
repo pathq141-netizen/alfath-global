@@ -989,6 +989,35 @@ function App() {
             </div>
 
             <div style={{
+              background: '#e0f2fe',
+              color: '#111',
+              padding: 10,
+              margin: '8px 0',
+              borderRadius: 8
+            }}>
+              <strong>TES FETCH FOTO</strong>
+              <button onClick={async () => {
+                const result = document.getElementById('hasil-fetch-foto');
+                result.textContent = 'Sedang mengetes...';
+                try {
+                  const response = await fetch(
+                    'https://alfath-global.kiospanel.my.id/uploads/42a0edb8-bdf1-41dd-b443-94f4b541206f.png'
+                  );
+                  const blob = await response.blob();
+                  result.textContent =
+                    'HTTP: ' + response.status +
+                    ' | TYPE: ' + response.headers.get('content-type') +
+                    ' | SIZE: ' + blob.size + ' bytes';
+                } catch (error) {
+                  result.textContent = 'FETCH GAGAL: ' + error.message;
+                }
+              }}>
+                TES FETCH SEKARANG
+              </button>
+              <div id="hasil-fetch-foto">Belum dites.</div>
+            </div>
+
+            <div style={{
               background: '#fff3cd',
               color: '#222',
               padding: 10,
