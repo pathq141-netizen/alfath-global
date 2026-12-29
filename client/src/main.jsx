@@ -1126,6 +1126,7 @@ function App() {
                         src={`${message.attachment_url}${message.attachment_url.includes("?") ? "&" : "?"}v=${encodeURIComponent(message.id || message.created_at || "1")}`}
                         alt="Lampiran foto"
                         loading="lazy"
+                        referrerPolicy="no-referrer"
                         onLoad={e => {
                           e.currentTarget.style.border = '3px solid #16a34a';
                         }}
