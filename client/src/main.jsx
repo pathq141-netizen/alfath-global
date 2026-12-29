@@ -964,28 +964,33 @@ function App() {
           <main className="messages">
             <div className="datepill">Percakapan pribadi</div>
 
-            <pre style={{
+            <div style={{
               background: '#fff3cd',
               color: '#222',
               padding: 10,
               borderRadius: 8,
-              fontSize: 10,
-              whiteSpace: 'pre-wrap',
+              fontSize: 11,
               overflowWrap: 'anywhere',
-              maxHeight: 220,
+              maxHeight: 240,
               overflow: 'auto'
             }}>
-              {JSON.stringify(
-                messages.filter(m => m.attachment_url).map(m => ({
-                  id: m.id,
-                  message_type: m.message_type,
-                  attachment_type: m.attachment_type,
-                  attachment_url: m.attachment_url
-                })),
-                null,
-                2
+              <strong>JUMLAH LAMPIRAN: {messages.filter(m => m.attachment_url).length}</strong>
+              {messages.filter(m => m.attachment_url).map((m, i) => (
+                <div key={m.id || i} style={{
+                  borderTop: '1px solid #ccc',
+                  marginTop: 6,
+                  paddingTop: 6
+                }}>
+                  <div>ID: {String(m.id || '-')}</div>
+                  <div>TIPE: {String(m.message_type || '-')}</div>
+                  <div>MIME: {String(m.attachment_type || '-')}</div>
+                  <div>URL: {String(m.attachment_url || '-')}</div>
+                </div>
+              ))}
+              {messages.filter(m => m.attachment_url).length === 0 && (
+                <div>Tidak ada lampiran yang diterima.</div>
               )}
-            </pre>
+            </div>
 
             {chatLoading && (
               <div className="empty">
