@@ -6,7 +6,7 @@ import {
   MessageCircle, Users, Video, Info, CircleUser, Search,
   Plus, ArrowLeft, Phone, Video as VideoIcon, Paperclip,
   Send, MoreVertical, Moon, Sun, LogOut, Lock, User,
-  Eye, EyeOff, RefreshCw
+  Eye, EyeOff, RefreshCw, Mic, Square
 } from 'lucide-react';
 import './style.css';
 
@@ -1064,7 +1064,7 @@ function App() {
               <Paperclip />
             </button>
             <button className="iconbtn" type="button" disabled={!chat.conversationId || sending} onClick={toggleVoiceRecording} title={recordingVoice ? 'Selesai merekam voice note' : 'Rekam voice note'} style={{color:recordingVoice?'#d32f2f':undefined}}>
-              {recordingVoice ? '■' : '🎙'}
+              {recordingVoice ? <Square size={20} /> : <Mic size={20} />}
             </button>
 
             <input

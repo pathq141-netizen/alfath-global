@@ -45,6 +45,18 @@ app.use(cors(corsOptions));
 app.use(express.json({ limit: '100kb' }));
 const uploadDir = path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, '../uploads'));
 fs.mkdirSync(uploadDir, { recursive: true });
+// Legacy media URLs may contain pipe-delimited metadata after the real filename
+// (for example: photo.png|image/png|2026-12-29). Filenames created by the
+// current uploader never contain '|', so normalize those old requests before
+// Express static resolves them.
+app.use('/uploads', (req, res, next) => {
+  const queryIndex = req.url.indexOf('?');
+  const pathname = queryIndex === -1 ? req.url : req.url.slice(0, queryIndex);
+  const query = queryIndex === -1 ? '' : req.url.slice(queryIndex);
+  const cleanPath = pathname.split('|', 1)[0];
+  if (cleanPath && cleanPath !== pathname) req.url = `${cleanPath}${query}`;
+  next();
+});
 app.use('/uploads', express.static(uploadDir, { fallthrough: false, maxAge: '1d' }));
 const upload = multer({
   storage: multer.memoryStorage(),
