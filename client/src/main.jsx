@@ -964,88 +964,6 @@ function App() {
           <main className="messages">
             <div className="datepill">Percakapan pribadi</div>
 
-            <div style={{
-              background: '#dbeafe',
-              color: '#111',
-              padding: 10,
-              borderRadius: 8,
-              margin: '8px 0'
-            }}>
-              <strong>TES GAMBAR LANGSUNG</strong>
-              <img
-                src="https://alfath-global.kiospanel.my.id/uploads/42a0edb8-bdf1-41dd-b443-94f4b541206f.png?test=direct"
-                referrerPolicy="no-referrer"
-                alt="TES GAMBAR GAGAL"
-                onLoad={() => console.log('TES GAMBAR LANGSUNG BERHASIL')}
-                onError={() => console.log('TES GAMBAR LANGSUNG GAGAL')}
-                style={{
-                  display: 'block',
-                  maxWidth: '100%',
-                  maxHeight: 180,
-                  border: '3px solid orange',
-                  borderRadius: 8,
-                  marginTop: 8
-                }}
-              />
-            </div>
-
-            <div style={{
-              background: '#e0f2fe',
-              color: '#111',
-              padding: 10,
-              margin: '8px 0',
-              borderRadius: 8
-            }}>
-              <strong>TES FETCH FOTO</strong>
-              <button onClick={async () => {
-                const result = document.getElementById('hasil-fetch-foto');
-                result.textContent = 'Sedang mengetes...';
-                try {
-                  const response = await fetch(
-                    'https://alfath-global.kiospanel.my.id/uploads/42a0edb8-bdf1-41dd-b443-94f4b541206f.png'
-                  );
-                  const blob = await response.blob();
-                  result.textContent =
-                    'HTTP: ' + response.status +
-                    ' | TYPE: ' + response.headers.get('content-type') +
-                    ' | SIZE: ' + blob.size + ' bytes';
-                } catch (error) {
-                  result.textContent = 'FETCH GAGAL: ' + error.message;
-                }
-              }}>
-                TES FETCH SEKARANG
-              </button>
-              <div id="hasil-fetch-foto">Belum dites.</div>
-            </div>
-
-            <div style={{
-              background: '#fff3cd',
-              color: '#222',
-              padding: 10,
-              borderRadius: 8,
-              fontSize: 11,
-              overflowWrap: 'anywhere',
-              maxHeight: 240,
-              overflow: 'auto'
-            }}>
-              <strong>JUMLAH LAMPIRAN: {messages.filter(m => m.attachment_url).length}</strong>
-              {messages.filter(m => m.attachment_url).map((m, i) => (
-                <div key={m.id || i} style={{
-                  borderTop: '1px solid #ccc',
-                  marginTop: 6,
-                  paddingTop: 6
-                }}>
-                  <div>ID: {String(m.id || '-')}</div>
-                  <div>TIPE: {String(m.message_type || '-')}</div>
-                  <div>MIME: {String(m.attachment_type || '-')}</div>
-                  <div>URL: {String(m.attachment_url || '-')}</div>
-                </div>
-              ))}
-              {messages.filter(m => m.attachment_url).length === 0 && (
-                <div>Tidak ada lampiran yang diterima.</div>
-              )}
-            </div>
-
             {chatLoading && (
               <div className="empty">
                 <p>Memuat percakapan...</p>
@@ -1127,13 +1045,8 @@ function App() {
                         alt="Lampiran foto"
                         loading="lazy"
                         referrerPolicy="no-referrer"
-                        onLoad={e => {
-                          e.currentTarget.style.border = '3px solid #16a34a';
-                        }}
                         onError={e => {
-                          e.currentTarget.alt = 'FOTO GAGAL DIMUAT';
-                          e.currentTarget.style.border = '3px solid red';
-                          e.currentTarget.style.minHeight = '40px';
+                          e.currentTarget.style.display = 'none';
                         }}
                         style={{
                           display: 'block',
