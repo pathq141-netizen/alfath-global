@@ -974,6 +974,7 @@ function App() {
               <strong>TES GAMBAR LANGSUNG</strong>
               <img
                 src="https://alfath-global.kiospanel.my.id/uploads/42a0edb8-bdf1-41dd-b443-94f4b541206f.png?test=direct"
+                referrerPolicy="no-referrer"
                 alt="TES GAMBAR GAGAL"
                 onLoad={() => console.log('TES GAMBAR LANGSUNG BERHASIL')}
                 onError={() => console.log('TES GAMBAR LANGSUNG GAGAL')}
