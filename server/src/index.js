@@ -50,6 +50,9 @@ fs.mkdirSync(uploadDir, { recursive: true });
 // current uploader never contain '|', so normalize those old requests before
 // Express static resolves them.
 app.use('/uploads', (req, res, next) => {
+  // Izinkan website Vercel memuat media dari domain API KiosPanel.
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+
   const queryIndex = req.url.indexOf('?');
   const pathname = queryIndex === -1 ? req.url : req.url.slice(0, queryIndex);
   const query = queryIndex === -1 ? '' : req.url.slice(queryIndex);
