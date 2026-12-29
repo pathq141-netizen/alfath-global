@@ -483,6 +483,15 @@ function App() {
         );
 
         if (active) {
+          console.log('CEK PESAN FOTO:', data.messages?.filter(m =>
+            m.attachment_url
+          ).map(m => ({
+            id: m.id,
+            type: m.message_type,
+            url: m.attachment_url,
+            mime: m.attachment_type
+          })));
+
           setMessages(
             Array.isArray(data.messages) ? data.messages : []
           );
@@ -954,6 +963,29 @@ function App() {
 
           <main className="messages">
             <div className="datepill">Percakapan pribadi</div>
+
+            <pre style={{
+              background: '#fff3cd',
+              color: '#222',
+              padding: 10,
+              borderRadius: 8,
+              fontSize: 10,
+              whiteSpace: 'pre-wrap',
+              overflowWrap: 'anywhere',
+              maxHeight: 220,
+              overflow: 'auto'
+            }}>
+              {JSON.stringify(
+                messages.filter(m => m.attachment_url).map(m => ({
+                  id: m.id,
+                  message_type: m.message_type,
+                  attachment_type: m.attachment_type,
+                  attachment_url: m.attachment_url
+                })),
+                null,
+                2
+              )}
+            </pre>
 
             {chatLoading && (
               <div className="empty">
