@@ -44,6 +44,7 @@ app.use(cors(corsOptions));
 
 app.use(express.json({ limit: '100kb' }));
 const uploadDir = path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, '../uploads'));
+const MAX_ACTIVE_GROUPS = Math.max(1, Number.parseInt(process.env.MAX_ACTIVE_GROUPS || '10', 10) || 10);
 fs.mkdirSync(uploadDir, { recursive: true });
 // Legacy media URLs may contain pipe-delimited metadata after the real filename
 // (for example: photo.png|image/png|2026-12-29). Filenames created by the
@@ -223,7 +224,7 @@ async function authenticate(req, res, next) {
 async function lockAndRefreshGroup(client, groupId) {
   const result = await client.query(
     `SELECT id, owner_id, conversation_id, name, description,
-            avatar_url, message_count, cooldown_until, deleted_at
+            avatar_url, message_count, cooldown_until, deleted_at, closed_at, closed_by
      FROM groups
      WHERE id = $1 AND deleted_at IS NULL
      FOR UPDATE`,
@@ -386,6 +387,14 @@ async function insertConversationMessage({
           error: 'Grup sedang cooldown. Chat akan terbuka kembali setelah 48 jam.',
           status: 423,
           cooldown_until: group.cooldown_until
+        };
+      }
+
+      if (group.closed_at) {
+        await client.query('ROLLBACK');
+        return {
+          error: 'Grup sedang ditutup oleh owner atau admin.',
+          status: 423
         };
       }
 
@@ -1215,10 +1224,10 @@ app.post('/api/groups', authenticate, chatLimiter, async (req, res, next) => {
     const active = await client.query(
       `SELECT COUNT(*)::int AS total FROM groups WHERE deleted_at IS NULL`
     );
-    if (active.rows[0].total >= 10) {
+    if (active.rows[0].total >= MAX_ACTIVE_GROUPS) {
       await client.query('ROLLBACK');
       return res.status(409).json({
-        error: 'Kuota 10 grup aktif secara global sudah penuh.'
+        error: `Kuota ${MAX_ACTIVE_GROUPS} grup aktif secara global sudah penuh.`
       });
     }
 
@@ -1317,6 +1326,7 @@ app.get('/api/groups', authenticate, chatLimiter, async (req, res, next) => {
          g.created_at,
          g.message_count,
          g.cooldown_until,
+         g.closed_at,
          COUNT(gm.user_id)::int AS member_count,
          mine.member_role AS my_role,
          latest.body AS last_message,
@@ -1341,7 +1351,7 @@ app.get('/api/groups', authenticate, chatLimiter, async (req, res, next) => {
       [req.user.id]
     );
 
-    res.json({ groups: result.rows });
+    res.json({ groups: result.rows, max_active_groups: MAX_ACTIVE_GROUPS });
   } catch (error) {
     next(error);
   }
@@ -1420,6 +1430,8 @@ app.get('/api/groups/:id', authenticate, chatLimiter, async (req, res, next) => 
         message_count: group.message_count,
         remaining_messages: Math.max(0, 100 - group.message_count),
         cooldown_until: group.cooldown_until,
+        closed_at: group.closed_at,
+        closed_by: group.closed_by,
         member_count: members.rows.length,
         my_role: membership.rows[0].role
       },
@@ -1904,6 +1916,161 @@ app.patch('/api/groups/:id/owner', authenticate, chatLimiter, async (req, res, n
     if (client) {
       await client.query('ROLLBACK').catch(() => {});
     }
+    next(error);
+  } finally {
+    if (client) client.release();
+  }
+});
+
+
+// GROUPS: CLOSE / REOPEN
+app.patch('/api/groups/:id/status', authenticate, chatLimiter, async (req, res, next) => {
+  const groupId = req.params.id;
+  const closed = req.body?.closed;
+  if (!validUUID(groupId) || typeof closed !== 'boolean') {
+    return res.status(400).json({ error: 'Status grup tidak valid.' });
+  }
+
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const group = await lockAndRefreshGroup(client, groupId);
+    if (!group) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Grup tidak ditemukan.' });
+    }
+
+    const actor = await client.query(
+      `SELECT member_role AS role FROM group_members
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, req.user.id]
+    );
+    if (!actor.rows.length || !['owner', 'admin'].includes(actor.rows[0].role)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Hanya owner atau admin yang dapat menutup atau membuka grup.' });
+    }
+
+    const updated = await client.query(
+      `UPDATE groups
+       SET closed_at = CASE WHEN $1 THEN COALESCE(closed_at, NOW()) ELSE NULL END,
+           closed_by = CASE WHEN $1 THEN $2 ELSE NULL END
+       WHERE id = $3
+       RETURNING closed_at, closed_by`,
+      [closed, req.user.id, groupId]
+    );
+    const members = await client.query(
+      `SELECT user_id FROM group_members WHERE group_id = $1`,
+      [groupId]
+    );
+    await client.query('COMMIT');
+
+    const targets = members.rows.map(member => `user:${member.user_id}`);
+    io.to(targets).emit('group:updated', {
+      id: groupId,
+      action: closed ? 'closed' : 'reopened',
+      closed_at: updated.rows[0].closed_at
+    });
+    return res.json({
+      success: true,
+      closed_at: updated.rows[0].closed_at,
+      message: closed ? 'Grup berhasil ditutup.' : 'Grup berhasil dibuka kembali.'
+    });
+  } catch (error) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    next(error);
+  } finally {
+    if (client) client.release();
+  }
+});
+
+// GROUPS: PERMANENT DELETE (OWNER ONLY). Frees the global active slot atomically.
+app.delete('/api/groups/:id', authenticate, chatLimiter, async (req, res, next) => {
+  const groupId = req.params.id;
+  if (!validUUID(groupId)) return res.status(400).json({ error: 'ID grup tidak valid.' });
+
+  let client;
+  let conversationId = null;
+  let filesToDelete = [];
+  let memberIds = [];
+
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    // Same global lock as creation: deletion and creation cannot race the 10-group cap.
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext('alfath-global-active-groups'))`
+    );
+
+    const group = await lockAndRefreshGroup(client, groupId);
+    if (!group) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Grup tidak ditemukan.' });
+    }
+    if (group.owner_id !== req.user.id) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Hanya owner yang dapat menghapus grup.' });
+    }
+
+    conversationId = group.conversation_id;
+    if (group.avatar_url) filesToDelete.push(group.avatar_url);
+
+    const attachments = await client.query(
+      `SELECT attachment_url FROM messages
+       WHERE conversation_id = $1 AND attachment_url IS NOT NULL
+       UNION
+       SELECT attachment_url FROM group_media_cleanup
+       WHERE group_id = $2`,
+      [conversationId, groupId]
+    );
+    filesToDelete.push(...attachments.rows.map(row => row.attachment_url));
+
+    const members = await client.query(
+      `SELECT user_id FROM group_members WHERE group_id = $1`,
+      [groupId]
+    );
+    memberIds = members.rows.map(row => row.user_id);
+
+    await client.query(`DELETE FROM groups WHERE id = $1`, [groupId]);
+    // groups references conversations; delete the conversation explicitly.
+    // Messages and conversation_members cascade from conversations.
+    await client.query(`DELETE FROM conversations WHERE id = $1`, [conversationId]);
+
+    await client.query('COMMIT');
+
+    io.in(`conversation:${conversationId}`).socketsLeave(`conversation:${conversationId}`);
+    for (const userId of memberIds) {
+      io.in(`user:${userId}`).socketsLeave(`conversation:${conversationId}`);
+      io.to(`user:${userId}`).emit('group:removed', {
+        id: groupId,
+        conversationId,
+        reason: 'deleted'
+      });
+    }
+
+    // Remove only UUID-named files from this application's uploads directory.
+    for (const url of filesToDelete) {
+      try {
+        const parsed = new URL(url, 'https://alfath-invalid.local');
+        const match = parsed.pathname.match(
+          /^\/uploads\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|jpeg|png|webp|gif|mp4|webm|mov|ogg|mp3|m4a|wav))$/i
+        );
+        if (!match) continue;
+        await fs.promises.unlink(path.join(uploadDir, match[1])).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+      } catch (error) {
+        console.error('Gagal membersihkan file grup yang dihapus:', error.message);
+      }
+    }
+
+    return res.json({
+      success: true,
+      message: 'Grup dan seluruh data percakapannya berhasil dihapus. Slot grup global tersedia kembali.'
+    });
+  } catch (error) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
     next(error);
   } finally {
     if (client) client.release();

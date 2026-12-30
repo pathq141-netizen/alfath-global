@@ -19,6 +19,13 @@ Migration 002 adds the `users.status` field expected by the API and normalizes l
 
 Do not run `schema.sql` against an existing production database: it is a fresh-install reference and is not a migration.
 
+
+## Group controls and global quota
+- Apply `server/db/migrations/003-groups-realtime-quota.sql` once for group chat tables and quota support.
+- Apply `server/db/migrations/004-group-controls.sql` once before deploying the backend build that supports closing/reopening groups.
+- `MAX_ACTIVE_GROUPS=10` controls the active-group limit across the entire application. Raise it to `20` later in the KiosPanel environment; the backend reads this value on startup.
+- Deleting a group is a permanent owner-only operation. It removes the group, conversation, membership, message rows, and application-owned uploaded media; the global slot is released transactionally with group creation.
+
 ## KiosPanel backend
 - Root directory: repository root (workspace root).
 - Install: `npm install`
@@ -31,6 +38,7 @@ Do not run `schema.sql` against an existing production database: it is a fresh-i
   - `UPLOAD_DIR` — writable persistent volume path.
   - `PORT` — supplied by the platform when available.
   - `MAX_UPLOAD_BYTES=104857600` — 100 MiB.
+  - `MAX_ACTIVE_GROUPS=10` — maximum active groups globally (optional; defaults to 10).
 - Ensure the selected Node.js version supports the dependencies (Node 18.18+ recommended).
 - Verify `https://alfath-global.kiospanel.my.id/health` returns HTTP 200 and `database: connected`.
 

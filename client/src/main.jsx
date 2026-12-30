@@ -22,7 +22,7 @@ async function apiRequest(path, options = {}) {
     response = await fetch(`${API_URL}${path}`, {
       ...options,
       headers: {
-        'Content-Type': 'application/json',
+        ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
         ...(options.headers || {})
       }
     });
@@ -121,6 +121,14 @@ function App() {
   const [groupMemberSearchLoading, setGroupMemberSearchLoading] = useState(false);
   const [groupManageBusy, setGroupManageBusy] = useState(false);
   const [groupManageError, setGroupManageError] = useState('');
+  const [groupInfoOpen, setGroupInfoOpen] = useState(false);
+  const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const [memberMenuId, setMemberMenuId] = useState(null);
+  const [groupEditName, setGroupEditName] = useState('');
+  const [groupEditDescription, setGroupEditDescription] = useState('');
+  const [groupSaving, setGroupSaving] = useState(false);
+  const [maxActiveGroups, setMaxActiveGroups] = useState(10);
+  const groupAvatarInputRef = useRef(null);
 
 
   const [msg, setMsg] = useState('');
@@ -408,6 +416,9 @@ function App() {
         headers: { Authorization: `Bearer ${token}` }
       });
       setGroups(Array.isArray(data.groups) ? data.groups : []);
+      if (Number.isInteger(data.max_active_groups) && data.max_active_groups > 0) {
+        setMaxActiveGroups(data.max_active_groups);
+      }
     } catch (error) {
       setGroupsError(error.message || 'Daftar grup gagal dimuat.');
     } finally {
@@ -584,6 +595,127 @@ function App() {
     );
   }
 
+
+  async function saveGroupInfo(event) {
+    event.preventDefault();
+    if (!chat?.id || groupSaving) return;
+    setGroupSaving(true);
+    setGroupManageError('');
+    try {
+      const data = await apiRequest(`/api/groups/${chat.id}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          name: groupEditName.trim(),
+          description: groupEditDescription.trim()
+        })
+      });
+      setChat(previous => previous?.id === chat.id
+        ? { ...previous, name: data.group.name, description: data.group.description }
+        : previous);
+      setGroupManageError('Info grup berhasil diperbarui.');
+      if (page === 'Grup') void loadGroups();
+    } catch (error) {
+      setGroupManageError(error.message || 'Info grup gagal diperbarui.');
+    } finally {
+      setGroupSaving(false);
+    }
+  }
+
+  async function uploadGroupAvatar(file) {
+    if (!file || !chat?.id || groupSaving) return;
+    if (!file.type.startsWith('image/')) {
+      setGroupManageError('Pilih file gambar untuk foto grup.');
+      return;
+    }
+    const body = new FormData();
+    body.append('avatar', file);
+    setGroupSaving(true);
+    setGroupManageError('');
+    try {
+      const data = await apiRequest(`/api/groups/${chat.id}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}` },
+        body
+      });
+      setChat(previous => previous?.id === chat.id
+        ? { ...previous, avatar_url: data.group.avatar_url }
+        : previous);
+      setGroupManageError('Foto grup berhasil diperbarui.');
+      if (page === 'Grup') void loadGroups();
+    } catch (error) {
+      setGroupManageError(error.message || 'Foto grup gagal diperbarui.');
+    } finally {
+      setGroupSaving(false);
+      if (groupAvatarInputRef.current) groupAvatarInputRef.current.value = '';
+    }
+  }
+
+  async function toggleGroupClosed() {
+    if (!chat?.id || groupManageBusy || !['owner', 'admin'].includes(chat.myRole)) return;
+    const closed = !chat.closedAt;
+    setGroupManageBusy(true);
+    setGroupManageError('');
+    setGroupMenuOpen(false);
+    try {
+      const data = await apiRequest(`/api/groups/${chat.id}/status`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ closed })
+      });
+      setChat(previous => previous?.id === chat.id
+        ? { ...previous, closedAt: data.closed_at || null }
+        : previous);
+      setGroupManageError(data.message || (closed ? 'Grup ditutup.' : 'Grup dibuka.'));
+    } catch (error) {
+      setGroupManageError(error.message || 'Status grup gagal diubah.');
+    } finally {
+      setGroupManageBusy(false);
+    }
+  }
+
+  async function leaveGroup() {
+    if (!chat?.id || groupManageBusy || chat.myRole === 'owner') return;
+    if (!window.confirm('Keluar dari grup ini? Kamu harus ditambahkan kembali untuk bergabung lagi.')) return;
+    setGroupManageBusy(true);
+    try {
+      await apiRequest(`/api/groups/${chat.id}/leave`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      setGroupMenuOpen(false);
+      setGroupInfoOpen(false);
+      backToHome();
+      await loadGroups();
+    } catch (error) {
+      setGroupManageError(error.message || 'Gagal keluar dari grup.');
+    } finally {
+      setGroupManageBusy(false);
+    }
+  }
+
+  async function deleteGroup() {
+    if (!chat?.id || chat.myRole !== 'owner' || groupManageBusy) return;
+    if (!window.confirm('HAPUS GRUP SECARA PERMANEN? Semua anggota, riwayat chat, dan media grup akan dihapus. Slot grup global langsung tersedia kembali. Tindakan ini tidak dapat dibatalkan.')) return;
+    setGroupManageBusy(true);
+    try {
+      await apiRequest(`/api/groups/${chat.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const deletedId = chat.id;
+      setGroups(previous => previous.filter(group => group.id !== deletedId));
+      setGroupInfoOpen(false);
+      setGroupMenuOpen(false);
+      backToHome();
+      await loadGroups();
+    } catch (error) {
+      setGroupManageError(error.message || 'Grup gagal dihapus.');
+    } finally {
+      setGroupManageBusy(false);
+    }
+  }
+
   async function openGroup(group) {
     if (!group?.id) return;
     setMessages([]);
@@ -598,15 +730,22 @@ function App() {
       const detail = data.group;
       if (!detail?.conversation_id) throw new Error('Data percakapan grup tidak lengkap.');
 
+      setGroupInfoOpen(false);
+      setGroupMenuOpen(false);
+      setMemberMenuId(null);
+      setGroupEditName(detail.name || '');
+      setGroupEditDescription(detail.description || '');
       setChat({
         kind: 'group',
         id: detail.id,
         name: detail.name,
+        description: detail.description,
         avatar_url: detail.avatar_url,
         conversationId: detail.conversation_id,
         memberCount: detail.member_count,
         remainingMessages: detail.remaining_messages,
         cooldownUntil: detail.cooldown_until,
+        closedAt: detail.closed_at,
         myRole: detail.my_role,
         members: Array.isArray(data.members) ? data.members : []
       });
@@ -634,10 +773,12 @@ function App() {
         return {
           ...previous,
           name: detail.name,
+          description: detail.description,
           avatar_url: detail.avatar_url,
           memberCount: detail.member_count,
           remainingMessages: detail.remaining_messages,
           cooldownUntil: detail.cooldown_until,
+          closedAt: detail.closed_at,
           myRole: detail.my_role,
           members: Array.isArray(data.members) ? data.members : []
         };
@@ -1095,6 +1236,9 @@ function App() {
   }
 
   function backToHome() {
+    setGroupInfoOpen(false);
+    setGroupMenuOpen(false);
+    setMemberMenuId(null);
     setChat(null);
     setMessages([]);
     setChatError('');
@@ -1358,6 +1502,7 @@ function App() {
     'Pengguna Alfath';
 
   const groupLocked = chat?.kind === 'group' && (
+    Boolean(chat.closedAt) ||
     Number(chat.remainingMessages ?? 100) <= 0 ||
     (chat.cooldownUntil && new Date(chat.cooldownUntil).getTime() > Date.now())
   );
@@ -1371,23 +1516,76 @@ function App() {
               <ArrowLeft />
             </button>
 
-            <Avatar name={chat.name} image={chat.avatar_url} />
-
-            <div className="grow">
-              <b>{chat.name}</b>
-              <small>
-                {chat.kind === 'group'
-                  ? `${chat.memberCount || 0}/20 anggota · ${chat.myRole || 'anggota'}`
-                  : `@${chat.username}`}
-              </small>
-            </div>
+            {chat.kind === 'group' ? (
+              <button
+                type="button"
+                className="chat-title-button"
+                onClick={() => {
+                  setGroupInfoOpen(value => !value);
+                  setGroupMenuOpen(false);
+                  setMemberMenuId(null);
+                  setGroupEditName(chat.name || '');
+                  setGroupEditDescription(chat.description || '');
+                }}
+                title="Buka info grup"
+              >
+                <Avatar name={chat.name} image={chat.avatar_url} />
+                <span className="grow">
+                  <b>{chat.name}</b>
+                  <small>{chat.memberCount || 0}/20 anggota · {chat.myRole || 'anggota'}</small>
+                </span>
+              </button>
+            ) : (
+              <>
+                <Avatar name={chat.name} image={chat.avatar_url} />
+                <div className="grow">
+                  <b>{chat.name}</b>
+                  <small>@{chat.username}</small>
+                </div>
+              </>
+            )}
 
             {chat.kind === 'group' ? (
-              <button className="iconbtn" type="button"
-                onClick={() => refreshGroup(chat.id)}
-                disabled={chatLoading} title="Muat ulang status grup">
-                <RefreshCw />
-              </button>
+              <div className="group-header-actions">
+                <button
+                  className="iconbtn"
+                  type="button"
+                  onClick={() => refreshGroup(chat.id)}
+                  disabled={chatLoading}
+                  title="Muat ulang status grup"
+                >
+                  <RefreshCw />
+                </button>
+                <button
+                  className="iconbtn"
+                  type="button"
+                  onClick={() => setGroupMenuOpen(value => !value)}
+                  title="Menu grup"
+                  aria-expanded={groupMenuOpen}
+                >
+                  <MoreVertical />
+                </button>
+                {groupMenuOpen && (
+                  <div className="group-action-menu">
+                    {['owner', 'admin'].includes(chat.myRole) && (
+                      <button type="button" onClick={toggleGroupClosed} disabled={groupManageBusy}>
+                        {chat.closedAt ? 'Buka grup' : 'Tutup grup'}
+                      </button>
+                    )}
+                    {chat.myRole !== 'owner' && (
+                      <button type="button" onClick={leaveGroup} disabled={groupManageBusy}>
+                        Keluar grup
+                      </button>
+                    )}
+                    <button type="button" onClick={() => {
+                      setGroupInfoOpen(true);
+                      setGroupMenuOpen(false);
+                    }}>
+                      Info grup
+                    </button>
+                  </div>
+                )}
+              </div>
             ) : (
               <>
                 <button className="iconbtn" onClick={() => startCall('audio')} title="Panggilan suara">
@@ -1396,144 +1594,141 @@ function App() {
                 <button className="iconbtn" onClick={() => startCall('video')} title="Panggilan video">
                   <VideoIcon />
                 </button>
+                <MoreVertical />
               </>
             )}
-
-            <MoreVertical />
           </header>
 
-          <main className="messages">
-            {chat.kind === 'group' && (
-              <div style={{
-                padding: '10px 12px',
-                marginBottom: 10,
-                borderRadius: 12,
-                background: 'var(--card-bg, #f0f0f0)'
-              }}>
-                <small style={{
-                  display: 'block',
-                  fontWeight: 700,
-                  marginBottom: 8
-                }}>
-                  Anggota grup ({chat.members?.length || 0}/20)
-                </small>
+          {chat.kind === 'group' && groupInfoOpen ? (
+            <main className="group-info-page">
+              <div className="group-info-back">
+                <button type="button" className="iconbtn" onClick={() => setGroupInfoOpen(false)}>
+                  <ArrowLeft />
+                </button>
+                <b>Info grup</b>
+              </div>
 
+              <section className="group-profile-card">
+                <input
+                  ref={groupAvatarInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/gif"
+                  hidden
+                  onChange={event => uploadGroupAvatar(event.target.files?.[0])}
+                />
+                <button
+                  type="button"
+                  className="group-avatar-picker"
+                  onClick={() => ['owner', 'admin'].includes(chat.myRole) && groupAvatarInputRef.current?.click()}
+                  disabled={!['owner', 'admin'].includes(chat.myRole) || groupSaving}
+                  title="Ganti foto grup"
+                >
+                  <Avatar name={chat.name} image={chat.avatar_url} />
+                  <span>Ganti foto</span>
+                </button>
+                <h2>{chat.name}</h2>
+                <p>{chat.description || 'Belum ada deskripsi grup.'}</p>
+                <small>{chat.memberCount || 0}/20 anggota · {chat.myRole}</small>
+              </section>
+
+              {['owner', 'admin'].includes(chat.myRole) && (
+                <form className="group-edit-card" onSubmit={saveGroupInfo}>
+                  <label>Nama grup</label>
+                  <input value={groupEditName} maxLength={60} onChange={event => setGroupEditName(event.target.value)} />
+                  <label>Deskripsi</label>
+                  <textarea value={groupEditDescription} maxLength={200} rows={3} onChange={event => setGroupEditDescription(event.target.value)} />
+                  <button className="primary" type="submit" disabled={groupSaving || !groupEditName.trim()}>
+                    {groupSaving ? 'Menyimpan...' : 'Simpan perubahan'}
+                  </button>
+                </form>
+              )}
+
+              <section className="group-members-card">
+                <div className="group-section-heading">
+                  <b>Anggota</b>
+                  <small>{chat.members?.length || 0}/20</small>
+                </div>
                 {['owner', 'admin'].includes(chat.myRole) && (
-                  <div style={{ display: 'grid', gap: 8, marginBottom: 12 }}>
+                  <div className="group-add-member">
                     <input
                       value={groupMemberQuery}
                       onChange={event => {
                         setGroupMemberQuery(event.target.value);
                         setGroupManageError('');
                       }}
-                      placeholder="Cari username atau nama pengguna..."
+                      placeholder="Cari username untuk menambahkan..."
                     />
-
-                    {groupMemberSearchLoading && (
-                      <small className="muted">Mencari pengguna...</small>
-                    )}
-
+                    {groupMemberSearchLoading && <small className="muted">Mencari pengguna...</small>}
                     {groupMemberResults.map(user => (
-                      <div
-                        key={user.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 8
-                        }}
-                      >
-                        <Avatar
-                          name={user.display_name || user.username}
-                          image={user.avatar_url}
-                        />
+                      <div className="group-search-result" key={user.id}>
+                        <Avatar name={user.display_name || user.username} image={user.avatar_url} />
                         <div className="grow">
                           <b>{user.display_name || user.username}</b>
                           <small>@{user.username}</small>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => addGroupMember(user)}
-                          disabled={groupManageBusy || (chat.members?.length || 0) >= 20}
-                        >
+                        <button type="button" onClick={() => addGroupMember(user)} disabled={groupManageBusy || (chat.members?.length || 0) >= 20}>
                           Tambah
                         </button>
                       </div>
                     ))}
-
-                    {!groupMemberSearchLoading &&
-                      groupMemberQuery.trim() &&
-                      groupMemberResults.length === 0 && (
-                        <small className="muted">
-                          Pengguna tidak ditemukan atau sudah menjadi anggota.
-                        </small>
-                      )}
+                    {!groupMemberSearchLoading && groupMemberQuery.trim() && groupMemberResults.length === 0 && (
+                      <small className="muted">Pengguna tidak ditemukan atau sudah menjadi anggota.</small>
+                    )}
                   </div>
                 )}
 
-                <div style={{ display: 'grid', gap: 8 }}>
-                  {(chat.members || []).map(member => (
-                    <div
-                      key={member.id}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        flexWrap: 'wrap',
-                        gap: 7,
-                        padding: '7px 0',
-                        borderBottom: '1px solid rgba(128,128,128,0.15)'
-                      }}
-                    >
-                      <Avatar
-                        name={member.display_name || member.username}
-                        image={member.avatar_url}
-                      />
-                      <div className="grow">
-                        <b>{member.display_name || member.username || 'Pengguna'}</b>
-                        <small>
-                          @{member.username} · {member.role}
-                        </small>
-                      </div>
-
-                      {chat.myRole === 'owner' && member.role !== 'owner' && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={groupManageBusy}
-                            onClick={() => changeGroupMemberRole(member)}
-                          >
-                            {member.role === 'admin' ? 'Jadikan anggota' : 'Jadikan admin'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={groupManageBusy}
-                            onClick={() => transferGroupOwner(member)}
-                          >
-                            Transfer owner
-                          </button>
-                        </>
-                      )}
-
-                      {(chat.myRole === 'owner' ||
-                        (chat.myRole === 'admin' && member.role === 'member')) &&
-                        member.role !== 'owner' && (
-                          <button
-                            type="button"
-                            disabled={groupManageBusy}
-                            onClick={() => removeGroupMember(member)}
-                          >
-                            Keluarkan
+                {(chat.members || []).map(member => (
+                  <div className="group-member-row" key={member.id}>
+                    <Avatar name={member.display_name || member.username} image={member.avatar_url} />
+                    <div className="grow">
+                      <b>{member.display_name || member.username || 'Pengguna'}</b>
+                      <small>@{member.username} · {member.role}</small>
+                    </div>
+                    {member.role === 'owner' && <span className="group-role-pill">Owner</span>}
+                    {member.role === 'admin' && <span className="group-role-pill">Admin</span>}
+                    {member.role !== 'owner' &&
+                      (chat.myRole === 'owner' || (chat.myRole === 'admin' && member.role === 'member')) && (
+                      <button className="iconbtn member-more" type="button" onClick={() => setMemberMenuId(value => value === member.id ? null : member.id)} title="Aksi anggota">
+                        <MoreVertical size={19} />
+                      </button>
+                    )}
+                    {memberMenuId === member.id && (
+                      <div className="member-action-menu">
+                        {chat.myRole === 'owner' && (
+                          <>
+                            <button type="button" onClick={() => { changeGroupMemberRole(member); setMemberMenuId(null); }}>
+                              {member.role === 'admin' ? 'Jadikan anggota' : 'Jadikan admin'}
+                            </button>
+                            <button type="button" onClick={() => { transferGroupOwner(member); setMemberMenuId(null); }}>
+                              Transfer owner
+                            </button>
+                          </>
+                        )}
+                        {(chat.myRole === 'owner' || (chat.myRole === 'admin' && member.role === 'member')) && (
+                          <button type="button" onClick={() => { removeGroupMember(member); setMemberMenuId(null); }}>
+                            Keluarkan anggota
                           </button>
                         )}
-                    </div>
-                  ))}
-                </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </section>
 
-                {groupManageError && (
-                  <small style={{ display: 'block', marginTop: 8 }}>
-                    {groupManageError}
-                  </small>
-                )}
-              </div>
+              {chat.myRole === 'owner' && (
+                <button className="danger-action" type="button" onClick={deleteGroup} disabled={groupManageBusy}>
+                  Hapus grup secara permanen
+                </button>
+              )}
+              {groupManageError && <p className="group-feedback">{groupManageError}</p>}
+            </main>
+          ) : (
+          <main className="messages">
+            {chat.kind === 'group' && chat.closedAt && (
+              <div className="group-closed-notice">Grup sedang ditutup oleh admin atau owner. Pesan baru dinonaktifkan.</div>
+            )}
+            {chat.kind === 'group' && groupManageError && (
+              <div className="group-action-feedback">{groupManageError}</div>
             )}
             <div className="datepill">
               {chat.kind === 'group'
@@ -1667,8 +1862,9 @@ function App() {
               );
             })}
           </main>
+          )}
 
-          <form className="composer" onSubmit={sendMessage}>
+          {!groupInfoOpen && <form className="composer" onSubmit={sendMessage}>
             <input ref={attachmentInputRef} type="file" accept="image/*,video/*" hidden onChange={e => uploadChatFile(e.target.files?.[0], 'media')} />
             <button className="iconbtn" type="button" disabled={!chat.conversationId || sending || groupLocked} onClick={() => attachmentInputRef.current?.click()} title="Kirim satu foto atau video">
               <Paperclip />
@@ -1698,7 +1894,7 @@ function App() {
             >
               <Send />
             </button>
-          </form>
+          </form>}
 
         </>
       ) : (
@@ -1838,7 +2034,7 @@ function App() {
                 </div>
 
                 <p className="muted">
-                  Maksimal 1 grup per akun, 10 grup aktif global, dan 20 anggota per grup.
+                  Maksimal {maxActiveGroups} grup aktif secara global untuk seluruh aplikasi, dan 20 anggota per grup.
                 </p>
 
                 {groupCreateOpen && (
@@ -1896,6 +2092,7 @@ function App() {
                         {' '}{Math.max(0, 100 - Number(group.message_count || 0))} pesan tersisa
                       </small>
                       {group.last_message && <small>{group.last_message}</small>}
+                      {group.closed_at && <small className="group-list-closed">Grup ditutup admin/owner</small>}
                       {group.cooldown_until && (
                         <small>
                           Cooldown hingga {new Date(group.cooldown_until).toLocaleString('id-ID')}
