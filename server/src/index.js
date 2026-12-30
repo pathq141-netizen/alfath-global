@@ -37,7 +37,7 @@ const corsOptions = {
     if (!origin || allowedOrigins.has(origin)) return callback(null, true);
     return callback(new Error('Origin tidak diizinkan oleh kebijakan CORS.'));
   },
-  methods: ['GET', 'POST'],
+  methods: ['GET', 'POST', 'PATCH', 'DELETE'],
   allowedHeaders: ['Content-Type', 'Authorization']
 };
 app.use(cors(corsOptions));
@@ -68,6 +68,18 @@ const upload = multer({
     const baseMime = String(file.mimetype || '').split(';')[0].toLowerCase();
     const allowed = /^(image\/(jpeg|png|webp|gif)|video\/(mp4|webm|quicktime)|audio\/(webm|ogg|mpeg|mp4|wav))$/i;
     cb(allowed.test(baseMime) ? null : new Error('Format file tidak didukung.'), allowed.test(baseMime));
+  }
+});
+
+
+// UPLOAD AVATAR GRUP: gambar maksimal 5 MB.
+const groupAvatarUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => {
+    const mime = String(file.mimetype || '').split(';')[0].toLowerCase();
+    const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+    cb(allowed.includes(mime) ? null : new Error('Foto grup harus JPEG, PNG, WebP, atau GIF.'), allowed.includes(mime));
   }
 });
 
@@ -202,6 +214,257 @@ async function authenticate(req, res, next) {
 
   } catch (error) {
     next(error);
+  }
+}
+
+
+// GROUP HELPERS
+// Panggil di dalam transaksi. Baris grup dikunci sampai transaksi selesai.
+async function lockAndRefreshGroup(client, groupId) {
+  const result = await client.query(
+    `SELECT id, owner_id, conversation_id, name, description,
+            avatar_url, message_count, cooldown_until, deleted_at
+     FROM groups
+     WHERE id = $1 AND deleted_at IS NULL
+     FOR UPDATE`,
+    [groupId]
+  );
+
+  if (!result.rows.length) return null;
+
+  const group = result.rows[0];
+
+  // Jika cooldown sudah habis, antrekan media sebelum menghapus riwayat.
+  const expired = await client.query(
+    `UPDATE groups
+     SET message_count = 0, cooldown_until = NULL
+     WHERE id = $1
+       AND cooldown_until IS NOT NULL
+       AND cooldown_until <= NOW()
+     RETURNING id`,
+    [groupId]
+  );
+
+  if (expired.rows.length) {
+    await client.query(
+      `INSERT INTO group_media_cleanup (group_id, attachment_url)
+       SELECT $1, attachment_url
+       FROM messages
+       WHERE conversation_id = $2
+         AND attachment_url IS NOT NULL
+       ON CONFLICT (group_id, attachment_url) DO NOTHING`,
+      [groupId, group.conversation_id]
+    );
+
+    await client.query(
+      `DELETE FROM messages WHERE conversation_id = $1`,
+      [group.conversation_id]
+    );
+
+    group.message_count = 0;
+    group.cooldown_until = null;
+  }
+
+  return group;
+}
+
+// Hanya menghapus file UUID yang memang dibuat oleh uploader aplikasi.
+async function processGroupMediaCleanup(groupId) {
+  let queued;
+
+  try {
+    queued = await pool.query(
+      `SELECT id, attachment_url
+       FROM group_media_cleanup
+       WHERE group_id = $1
+       ORDER BY id ASC
+       LIMIT 100`,
+      [groupId]
+    );
+  } catch (error) {
+    console.error('Antrean cleanup media grup gagal dibaca:', error.message);
+    return;
+  }
+
+  for (const item of queued.rows) {
+    let filename = null;
+
+    try {
+      const parsed = new URL(
+        item.attachment_url,
+        'https://alfath-invalid.local'
+      );
+      const match = parsed.pathname.match(
+        /^\/uploads\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp|gif|mp4|webm|mov|ogg|mp3|m4a|wav))$/i
+      );
+
+      if (match) filename = match[1];
+
+      if (filename) {
+        const filePath = path.resolve(uploadDir, filename);
+
+        if (path.dirname(filePath) !== path.resolve(uploadDir)) {
+          continue;
+        }
+
+        try {
+          await fs.promises.unlink(filePath);
+        } catch (error) {
+          if (error.code !== 'ENOENT') continue;
+        }
+      }
+
+      // URL lama/tidak valid tidak boleh digunakan untuk menghapus file.
+      // Hapus antreannya agar tidak menghambat antrean berikutnya.
+      await pool.query(
+        `DELETE FROM group_media_cleanup WHERE id = $1`,
+        [item.id]
+      );
+    } catch (error) {
+      console.error('Pembersihan media grup gagal:', error.message);
+    }
+  }
+}
+
+
+// INSERT PESAN DENGAN KUOTA GRUP ATOMIK.
+// Direct chat tetap memakai jalur membership yang sama tanpa kuota grup.
+async function insertConversationMessage({
+  conversationId,
+  userId,
+  body,
+  messageType,
+  attachmentUrl = null,
+  attachmentType = null
+}) {
+  const client = await pool.connect();
+  let groupId = null;
+
+  try {
+    await client.query('BEGIN');
+
+    const groupLookup = await client.query(
+      `SELECT id, deleted_at
+       FROM groups
+       WHERE conversation_id = $1
+       FOR UPDATE`,
+      [conversationId]
+    );
+
+    if (groupLookup.rows.length) {
+      const foundGroup = groupLookup.rows[0];
+
+      if (foundGroup.deleted_at) {
+        await client.query('ROLLBACK');
+        return { error: 'Grup sudah tidak aktif.', status: 404 };
+      }
+
+      groupId = foundGroup.id;
+      const group = await lockAndRefreshGroup(client, groupId);
+
+      if (!group) {
+        await client.query('ROLLBACK');
+        return { error: 'Grup tidak ditemukan.', status: 404 };
+      }
+
+      const member = await client.query(
+        `SELECT 1
+         FROM group_members
+         WHERE group_id = $1 AND user_id = $2`,
+        [groupId, userId]
+      );
+
+      if (!member.rows.length) {
+        await client.query('ROLLBACK');
+        return { error: 'Kamu bukan anggota grup ini.', status: 403 };
+      }
+
+      if (group.cooldown_until &&
+          new Date(group.cooldown_until).getTime() > Date.now()) {
+        await client.query('ROLLBACK');
+        return {
+          error: 'Grup sedang cooldown. Chat akan terbuka kembali setelah 48 jam.',
+          status: 423,
+          cooldown_until: group.cooldown_until
+        };
+      }
+
+      if (group.message_count >= 100) {
+        await client.query('ROLLBACK');
+        return {
+          error: 'Kuota 100 pesan grup sudah habis.',
+          status: 423
+        };
+      }
+    } else {
+      const membership = await client.query(
+        `SELECT 1
+         FROM conversation_members
+         WHERE conversation_id = $1 AND user_id = $2`,
+        [conversationId, userId]
+      );
+
+      if (!membership.rows.length) {
+        await client.query('ROLLBACK');
+        return {
+          error: 'Kamu bukan anggota percakapan ini.',
+          status: 403
+        };
+      }
+    }
+
+    const result = await client.query(
+      `INSERT INTO messages
+         (id, conversation_id, sender_id, body, message_type,
+          attachment_url, attachment_type)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, conversation_id, sender_id, body, message_type,
+                 attachment_url, attachment_type, created_at`,
+      [
+        crypto.randomUUID(),
+        conversationId,
+        userId,
+        body,
+        messageType,
+        attachmentUrl,
+        attachmentType
+      ]
+    );
+
+    let quota = null;
+
+    if (groupId) {
+      const updated = await client.query(
+        `UPDATE groups
+         SET message_count = message_count + 1,
+             cooldown_until = CASE
+               WHEN message_count + 1 >= 100
+               THEN NOW() + INTERVAL '48 hours'
+               ELSE cooldown_until
+             END
+         WHERE id = $1
+         RETURNING message_count, cooldown_until`,
+        [groupId]
+      );
+
+      quota = updated.rows[0];
+    }
+
+    await client.query('COMMIT');
+
+    if (groupId) {
+      await processGroupMediaCleanup(groupId);
+    }
+
+    return {
+      message: result.rows[0],
+      quota
+    };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
   }
 }
 
@@ -605,12 +868,15 @@ app.get(
 );
 
 // GET CONVERSATION MESSAGES
-
 app.get(
   '/api/conversations/:id/messages',
   authenticate,
   chatLimiter,
   async (req, res, next) => {
+    let client = null;
+    let groupId = null;
+    let transactionOpen = false;
+
     try {
       const conversationId = req.params.id;
 
@@ -620,18 +886,83 @@ app.get(
         });
       }
 
-      const membership = await pool.query(
-        `SELECT 1
-         FROM conversation_members
+      client = await pool.connect();
+      await client.query('BEGIN');
+      transactionOpen = true;
+
+      const groupLookup = await client.query(
+        `SELECT id, deleted_at
+         FROM groups
          WHERE conversation_id = $1
-           AND user_id = $2`,
-        [conversationId, req.user.id]
+         FOR UPDATE`,
+        [conversationId]
       );
 
-      if (!membership.rows.length) {
-        return res.status(403).json({
-          error: 'Kamu bukan anggota percakapan ini.'
-        });
+      if (groupLookup.rows.length) {
+        const foundGroup = groupLookup.rows[0];
+
+        if (foundGroup.deleted_at) {
+          await client.query('ROLLBACK');
+          transactionOpen = false;
+
+          return res.status(404).json({
+            error: 'Grup sudah tidak aktif.'
+          });
+        }
+
+        groupId = foundGroup.id;
+
+        const group = await lockAndRefreshGroup(client, groupId);
+
+        if (!group) {
+          await client.query('ROLLBACK');
+          transactionOpen = false;
+
+          return res.status(404).json({
+            error: 'Grup tidak ditemukan.'
+          });
+        }
+
+        const membership = await client.query(
+          `SELECT 1
+           FROM group_members
+           WHERE group_id = $1 AND user_id = $2`,
+          [groupId, req.user.id]
+        );
+
+        if (!membership.rows.length) {
+          await client.query('ROLLBACK');
+          transactionOpen = false;
+
+          return res.status(403).json({
+            error: 'Kamu bukan anggota grup ini.'
+          });
+        }
+      } else {
+        const membership = await client.query(
+          `SELECT 1
+           FROM conversation_members
+           WHERE conversation_id = $1 AND user_id = $2`,
+          [conversationId, req.user.id]
+        );
+
+        if (!membership.rows.length) {
+          await client.query('ROLLBACK');
+          transactionOpen = false;
+
+          return res.status(403).json({
+            error: 'Kamu bukan anggota percakapan ini.'
+          });
+        }
+      }
+
+      await client.query('COMMIT');
+      transactionOpen = false;
+      client.release();
+      client = null;
+
+      if (groupId) {
+        await processGroupMediaCleanup(groupId);
       }
 
       const result = await pool.query(
@@ -665,15 +996,18 @@ app.get(
       res.json({
         messages: result.rows
       });
-
     } catch (error) {
+      if (client && transactionOpen) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
       next(error);
+    } finally {
+      if (client) client.release();
     }
   }
 );
 
 // SEND TEXT MESSAGE
-
 app.post(
   '/api/conversations/:id/messages',
   authenticate,
@@ -697,45 +1031,26 @@ app.post(
         });
       }
 
-      const membership = await pool.query(
-        `SELECT 1
-         FROM conversation_members
-         WHERE conversation_id = $1
-           AND user_id = $2`,
-        [conversationId, req.user.id]
-      );
+      const saved = await insertConversationMessage({
+        conversationId,
+        userId: req.user.id,
+        body,
+        messageType: 'text'
+      });
 
-      if (!membership.rows.length) {
-        return res.status(403).json({
-          error: 'Kamu bukan anggota percakapan ini.'
-        });
+      if (saved.error) {
+        return res.status(saved.status).json(saved);
       }
 
-      const messageId = crypto.randomUUID();
-
-      const result = await pool.query(
-        `INSERT INTO messages
-         (id, conversation_id, sender_id, body, message_type)
-         VALUES ($1, $2, $3, $4, 'text')
-         RETURNING
-           id,
-           conversation_id,
-           sender_id,
-           body,
-           message_type,
-           created_at`,
-        [
-          messageId,
-          conversationId,
-          req.user.id,
-          body
-        ]
+      await publishConversationMessage(
+        saved.message.id,
+        conversationId
       );
 
       res.status(201).json({
-        message: result.rows[0]
+        message: saved.message,
+        quota: saved.quota
       });
-
     } catch (error) {
       next(error);
     }
@@ -743,32 +1058,1119 @@ app.post(
 );
 
 // SEND ONE MEDIA FILE OR ONE VOICE NOTE PER MESSAGE
-app.post('/api/conversations/:id/attachments', authenticate, chatLimiter, upload.single('file'), async (req, res, next) => {
+app.post(
+  '/api/conversations/:id/attachments',
+  authenticate,
+  chatLimiter,
+  upload.single('file'),
+  async (req, res, next) => {
+    let uploadedPath = null;
+
+    try {
+      const conversationId = req.params.id;
+
+      if (!validUUID(conversationId)) {
+        return res.status(400).json({
+          error: 'ID percakapan tidak valid.'
+        });
+      }
+
+      if (!req.file) {
+        return res.status(400).json({
+          error: 'Pilih satu file terlebih dahulu.'
+        });
+      }
+
+      const isVoice = String(req.body.kind || '') === 'voice';
+      const baseMime = String(req.file.mimetype || '')
+        .split(';')[0]
+        .toLowerCase();
+
+      const type = isVoice
+        ? 'audio'
+        : baseMime.startsWith('image/')
+          ? 'image'
+          : baseMime.startsWith('video/')
+            ? 'video'
+            : null;
+
+      if (!type || (isVoice && !baseMime.startsWith('audio/'))) {
+        return res.status(400).json({
+          error: 'Jenis media tidak sesuai.'
+        });
+      }
+
+      if (!matchesMediaSignature(req.file.buffer, baseMime)) {
+        return res.status(415).json({
+          error: 'Isi file tidak cocok dengan MIME type yang dikirim.'
+        });
+      }
+
+      const ext = ({
+        'image/jpeg': '.jpg',
+        'image/png': '.png',
+        'image/webp': '.webp',
+        'image/gif': '.gif',
+        'video/mp4': '.mp4',
+        'video/webm': '.webm',
+        'video/quicktime': '.mov',
+        'audio/webm': '.webm',
+        'audio/ogg': '.ogg',
+        'audio/mpeg': '.mp3',
+        'audio/mp4': '.m4a',
+        'audio/wav': '.wav'
+      })[baseMime];
+
+      if (!ext) {
+        return res.status(400).json({
+          error: 'Ekstensi file tidak didukung.'
+        });
+      }
+
+      const filename = `${crypto.randomUUID()}${ext}`;
+      uploadedPath = path.join(uploadDir, filename);
+
+      await fs.promises.writeFile(
+        uploadedPath,
+        req.file.buffer,
+        { flag: 'wx' }
+      );
+
+      const mediaUrl =
+        `${(process.env.PUBLIC_API_URL || 'https://alfath-global.kiospanel.my.id').replace(/\/+$/, '')}/uploads/${filename}`;
+
+      const saved = await insertConversationMessage({
+        conversationId,
+        userId: req.user.id,
+        body: isVoice ? 'Pesan suara' : '',
+        messageType: type,
+        attachmentUrl: mediaUrl,
+        attachmentType: req.file.mimetype
+      });
+
+      if (saved.error) {
+        await fs.promises.unlink(uploadedPath).catch(() => {});
+        uploadedPath = null;
+
+        return res.status(saved.status).json(saved);
+      }
+
+      await publishConversationMessage(
+        saved.message.id,
+        conversationId
+      );
+
+      res.status(201).json({
+        message: saved.message,
+        quota: saved.quota
+      });
+    } catch (error) {
+      if (uploadedPath) {
+        await fs.promises.unlink(uploadedPath).catch(() => {});
+      }
+      next(error);
+    }
+  }
+);
+
+// GROUPS: CREATE
+app.post('/api/groups', authenticate, chatLimiter, async (req, res, next) => {
+  let client;
   try {
-    const conversationId = req.params.id;
-    if (!validUUID(conversationId)) return res.status(400).json({ error: 'ID percakapan tidak valid.' });
-    if (!req.file) return res.status(400).json({ error: 'Pilih satu file terlebih dahulu.' });
-    const membership = await pool.query('SELECT 1 FROM conversation_members WHERE conversation_id=$1 AND user_id=$2', [conversationId, req.user.id]);
-    if (!membership.rows.length) return res.status(403).json({ error: 'Kamu bukan anggota percakapan ini.' });
-    const isVoice = String(req.body.kind || '') === 'voice';
-    const baseMime = String(req.file.mimetype || '').split(';')[0].toLowerCase();
-    const type = isVoice ? 'audio' : baseMime.startsWith('image/') ? 'image' : baseMime.startsWith('video/') ? 'video' : null;
-    if (!type || (isVoice && !baseMime.startsWith('audio/'))) return res.status(400).json({ error: 'Jenis media tidak sesuai.' });
-    if (!matchesMediaSignature(req.file.buffer, baseMime)) return res.status(415).json({ error: 'Isi file tidak cocok dengan MIME type yang dikirim.' });
-    const ext = ({'image/jpeg':'.jpg','image/png':'.png','image/webp':'.webp','image/gif':'.gif','video/mp4':'.mp4','video/webm':'.webm','video/quicktime':'.mov','audio/webm':'.webm','audio/ogg':'.ogg','audio/mpeg':'.mp3','audio/mp4':'.m4a','audio/wav':'.wav'})[baseMime];
-    if (!ext) return res.status(400).json({ error: 'Ekstensi file tidak didukung.' });
-    const filename = `${crypto.randomUUID()}${ext}`;
-    await fs.promises.writeFile(path.join(uploadDir, filename), req.file.buffer, { flag: 'wx' });
-    const mediaUrl = `${(process.env.PUBLIC_API_URL || 'https://alfath-global.kiospanel.my.id').replace(/\/+$/, '')}/uploads/${filename}`;
-    const result = await pool.query(
-      `INSERT INTO messages (id, conversation_id, sender_id, body, message_type, attachment_url, attachment_type)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)
-       RETURNING id, conversation_id, sender_id, body, message_type, attachment_url, attachment_type, created_at`,
-      [crypto.randomUUID(), conversationId, req.user.id, isVoice ? 'Pesan suara' : '', type, mediaUrl, req.file.mimetype]
+    const name = String(req.body.name || '').trim();
+    const description = String(req.body.description || '').trim();
+
+    if (!name || name.length > 60) {
+      return res.status(400).json({ error: 'Nama grup harus 1-60 karakter.' });
+    }
+    if (description.length > 200) {
+      return res.status(400).json({ error: 'Deskripsi maksimal 200 karakter.' });
+    }
+
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    // Serialisasi pembuatan grup agar batas global tidak bisa dilewati bersamaan.
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext('alfath-global-active-groups'))`
     );
-    res.status(201).json({ message: result.rows[0] });
-  } catch (error) { next(error); }
+
+    // Sinkronkan create dengan transfer owner untuk akun yang sama.
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext('alfath-global-owner:' || $1))`,
+      [req.user.id]
+    );
+
+    const owned = await client.query(
+      `SELECT id FROM groups WHERE owner_id = $1 LIMIT 1`,
+      [req.user.id]
+    );
+    if (owned.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: 'Setiap akun hanya boleh membuat satu grup.'
+      });
+    }
+
+    const active = await client.query(
+      `SELECT COUNT(*)::int AS total FROM groups WHERE deleted_at IS NULL`
+    );
+    if (active.rows[0].total >= 10) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: 'Kuota 10 grup aktif secara global sudah penuh.'
+      });
+    }
+
+    const groupId = crypto.randomUUID();
+    const conversationId = crypto.randomUUID();
+
+    await client.query(
+      `INSERT INTO conversations (id, kind) VALUES ($1, 'group')`,
+      [conversationId]
+    );
+
+    await client.query(
+      `INSERT INTO groups
+       (id, name, description, owner_id, conversation_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [groupId, name, description, req.user.id, conversationId]
+    );
+
+    await client.query(
+      `INSERT INTO group_members (group_id, user_id, member_role)
+       VALUES ($1, $2, 'owner')`,
+      [groupId, req.user.id]
+    );
+
+    await client.query(
+      `INSERT INTO conversation_members
+       (conversation_id, user_id, member_role)
+       VALUES ($1, $2, 'owner')`,
+      [conversationId, req.user.id]
+    );
+
+    await client.query('COMMIT');
+
+    res.status(201).json({
+      group: {
+        id: groupId,
+        conversation_id: conversationId,
+        name,
+        description,
+        owner_id: req.user.id,
+        member_count: 1,
+        message_count: 0,
+        cooldown_until: null
+      }
+    });
+  } catch (error) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    if (error.code === '23505') {
+      return res.status(409).json({
+        error: 'Akun ini sudah pernah membuat grup.'
+      });
+    }
+    next(error);
+  } finally {
+    if (client) client.release();
+  }
 });
+
+// GROUPS: LIST MY GROUPS
+app.get('/api/groups', authenticate, chatLimiter, async (req, res, next) => {
+  try {
+    const found = await pool.query(
+      `SELECT g.id
+       FROM groups g
+       JOIN group_members gm ON gm.group_id = g.id
+       WHERE gm.user_id = $1
+         AND g.deleted_at IS NULL
+       ORDER BY g.created_at DESC`,
+      [req.user.id]
+    );
+
+    // Refresh cooldown secara lazy, tanpa timer atau polling.
+    for (const row of found.rows) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await lockAndRefreshGroup(client, row.id);
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw error;
+      } finally {
+        client.release();
+      }
+      await processGroupMediaCleanup(row.id);
+    }
+
+    const result = await pool.query(
+      `SELECT
+         g.id,
+         g.name,
+         g.description,
+         g.avatar_url,
+         g.owner_id,
+         g.conversation_id,
+         g.created_at,
+         g.message_count,
+         g.cooldown_until,
+         COUNT(gm.user_id)::int AS member_count,
+         mine.role AS my_role,
+         latest.body AS last_message,
+         latest.message_type AS last_message_type,
+         latest.created_at AS last_message_at
+       FROM groups g
+       JOIN group_members mine
+         ON mine.group_id = g.id AND mine.user_id = $1
+       JOIN group_members gm ON gm.group_id = g.id
+       LEFT JOIN LATERAL (
+         SELECT body, message_type, created_at
+         FROM messages
+         WHERE conversation_id = g.conversation_id
+           AND deleted_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1
+       ) latest ON TRUE
+       WHERE g.deleted_at IS NULL
+       GROUP BY g.id, mine.role, latest.body,
+                latest.message_type, latest.created_at
+       ORDER BY g.created_at DESC`,
+      [req.user.id]
+    );
+
+    res.json({ groups: result.rows });
+  } catch (error) {
+    next(error);
+  }
+});
+
+
+// GROUPS: DETAIL DAN DAFTAR ANGGOTA
+app.get('/api/groups/:id', authenticate, chatLimiter, async (req, res, next) => {
+  const groupId = req.params.id;
+
+  if (!validUUID(groupId)) {
+    return res.status(400).json({ error: 'ID grup tidak valid.' });
+  }
+
+  let client;
+
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    const group = await lockAndRefreshGroup(client, groupId);
+
+    if (!group) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Grup tidak ditemukan.' });
+    }
+
+    const membership = await client.query(
+      `SELECT member_role AS role
+       FROM group_members
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, req.user.id]
+    );
+
+    if (!membership.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Kamu bukan anggota grup ini.' });
+    }
+
+    const members = await client.query(
+      `SELECT
+         u.id,
+         u.username,
+         p.display_name,
+         p.avatar_url,
+         gm.member_role AS role,
+         gm.joined_at
+       FROM group_members gm
+       JOIN users u ON u.id = gm.user_id
+       LEFT JOIN user_profiles p ON p.user_id = u.id
+       WHERE gm.group_id = $1
+       ORDER BY
+         CASE gm.member_role
+           WHEN 'owner' THEN 0
+           WHEN 'admin' THEN 1
+           ELSE 2
+         END,
+         gm.joined_at ASC`,
+      [groupId]
+    );
+
+    await client.query('COMMIT');
+    client.release();
+    client = null;
+
+    await processGroupMediaCleanup(groupId);
+
+    res.json({
+      group: {
+        id: group.id,
+        name: group.name,
+        description: group.description,
+        avatar_url: group.avatar_url,
+        owner_id: group.owner_id,
+        conversation_id: group.conversation_id,
+        message_count: group.message_count,
+        remaining_messages: Math.max(0, 100 - group.message_count),
+        cooldown_until: group.cooldown_until,
+        member_count: members.rows.length,
+        my_role: membership.rows[0].role
+      },
+      members: members.rows
+    });
+  } catch (error) {
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    next(error);
+  } finally {
+    if (client) client.release();
+  }
+});
+
+
+// GROUPS: ADD MEMBER
+app.post('/api/groups/:id/members', authenticate, chatLimiter, async (req, res, next) => {
+  const groupId = req.params.id;
+  const userId = req.body.userId;
+
+  if (!validUUID(groupId) || !validUUID(userId)) {
+    return res.status(400).json({ error: 'ID grup atau pengguna tidak valid.' });
+  }
+
+  let client;
+
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    const group = await lockAndRefreshGroup(client, groupId);
+
+    if (!group) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Grup tidak ditemukan.' });
+    }
+
+    const actor = await client.query(
+      `SELECT member_role AS role FROM group_members
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, req.user.id]
+    );
+
+    if (!actor.rows.length ||
+        !['owner', 'admin'].includes(actor.rows[0].role)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Hanya owner atau admin yang dapat menambahkan anggota.' });
+    }
+
+    const target = await client.query(
+      `SELECT id FROM users
+       WHERE id = $1 AND status = 'active'`,
+      [userId]
+    );
+
+    if (!target.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Pengguna tidak ditemukan atau tidak aktif.' });
+    }
+
+    const existing = await client.query(
+      `SELECT 1 FROM group_members
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, userId]
+    );
+
+    if (existing.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Pengguna sudah menjadi anggota grup.' });
+    }
+
+    const count = await client.query(
+      `SELECT COUNT(*)::int AS total
+       FROM group_members
+       WHERE group_id = $1`,
+      [groupId]
+    );
+
+    if (count.rows[0].total >= 20) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Maksimal 20 anggota dalam satu grup.' });
+    }
+
+    await client.query(
+      `INSERT INTO group_members (group_id, user_id, member_role)
+       VALUES ($1, $2, 'member')`,
+      [groupId, userId]
+    );
+
+    await client.query(
+      `INSERT INTO conversation_members
+       (conversation_id, user_id, member_role)
+       VALUES ($1, $2, 'member')
+       ON CONFLICT (conversation_id, user_id)
+       DO UPDATE SET member_role = 'member'`,
+      [group.conversation_id, userId]
+    );
+
+    const updatedMembers = await client.query(
+      `SELECT user_id FROM group_members WHERE group_id = $1`,
+      [groupId]
+    );
+
+    const groupUpdateTargets = updatedMembers.rows.map(
+      member => `user:${member.user_id}`
+    );
+
+    await client.query('COMMIT');
+
+    io.to(groupUpdateTargets).emit('group:updated', {
+      id: groupId,
+      action: 'member_added'
+    });
+
+    res.status(201).json({
+      success: true,
+      message: 'Anggota berhasil ditambahkan.',
+      userId
+    });
+  } catch (error) {
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    next(error);
+  } finally {
+    if (client) client.release();
+  }
+});
+
+
+// GROUPS: REMOVE MEMBER
+app.delete('/api/groups/:id/members/:userId', authenticate, chatLimiter, async (req, res, next) => {
+  const groupId = req.params.id;
+  const userId = req.params.userId;
+
+  if (!validUUID(groupId) || !validUUID(userId)) {
+    return res.status(400).json({ error: 'ID grup atau pengguna tidak valid.' });
+  }
+
+  if (userId === req.user.id) {
+    return res.status(400).json({ error: 'Gunakan fitur keluar grup untuk meninggalkan grup.' });
+  }
+
+  let client;
+  let conversationId = null;
+
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    const group = await lockAndRefreshGroup(client, groupId);
+
+    if (!group) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Grup tidak ditemukan.' });
+    }
+
+    const actor = await client.query(
+      `SELECT member_role AS role FROM group_members
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, req.user.id]
+    );
+
+    if (!actor.rows.length ||
+        !['owner', 'admin'].includes(actor.rows[0].role)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Tidak memiliki izin mengeluarkan anggota.' });
+    }
+
+    const target = await client.query(
+      `SELECT member_role AS role FROM group_members
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, userId]
+    );
+
+    if (!target.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Anggota tidak ditemukan.' });
+    }
+
+    if (target.rows[0].role === 'owner') {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Owner grup tidak dapat dikeluarkan.' });
+    }
+
+    if (actor.rows[0].role === 'admin' &&
+        target.rows[0].role !== 'member') {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Admin hanya dapat mengeluarkan anggota biasa.' });
+    }
+
+    conversationId = group.conversation_id;
+
+    await client.query(
+      `DELETE FROM group_members
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, userId]
+    );
+
+    await client.query(
+      `DELETE FROM conversation_members
+       WHERE conversation_id = $1 AND user_id = $2`,
+      [conversationId, userId]
+    );
+
+    const updatedMembers = await client.query(
+      `SELECT user_id FROM group_members WHERE group_id = $1`,
+      [groupId]
+    );
+
+    const groupUpdateTargets = updatedMembers.rows.map(
+      member => `user:${member.user_id}`
+    );
+
+    await client.query('COMMIT');
+
+    // Cabut akses room dari seluruh perangkat anggota setelah DB berhasil.
+    io.in(`user:${userId}`).socketsLeave(`conversation:${conversationId}`);
+
+    io.to(`user:${userId}`).emit('group:removed', {
+      id: groupId,
+      conversationId,
+      reason: 'removed'
+    });
+
+    io.to(groupUpdateTargets).emit('group:updated', {
+      id: groupId,
+      action: 'member_removed'
+    });
+
+    res.json({
+      success: true,
+      message: 'Anggota berhasil dikeluarkan.'
+    });
+  } catch (error) {
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    next(error);
+  } finally {
+    if (client) client.release();
+  }
+});
+
+
+// GROUPS: UPDATE MEMBER ROLE
+app.patch('/api/groups/:id/members/:userId/role', authenticate, chatLimiter, async (req, res, next) => {
+  const groupId = req.params.id;
+  const userId = req.params.userId;
+  const newRole = String(req.body.role || '');
+
+  if (!validUUID(groupId) || !validUUID(userId)) {
+    return res.status(400).json({ error: 'ID grup atau pengguna tidak valid.' });
+  }
+
+  if (!['admin', 'member'].includes(newRole)) {
+    return res.status(400).json({ error: 'Role hanya boleh admin atau member.' });
+  }
+
+  let client;
+
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    const group = await lockAndRefreshGroup(client, groupId);
+
+    if (!group) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Grup tidak ditemukan.' });
+    }
+
+    const actor = await client.query(
+      `SELECT member_role AS role FROM group_members
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, req.user.id]
+    );
+
+    if (!actor.rows.length || actor.rows[0].role !== 'owner') {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Hanya owner yang dapat mengatur admin.' });
+    }
+
+    const target = await client.query(
+      `SELECT member_role AS role FROM group_members
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, userId]
+    );
+
+    if (!target.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Anggota tidak ditemukan.' });
+    }
+
+    if (target.rows[0].role === 'owner') {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Role owner tidak dapat diubah.' });
+    }
+
+    await client.query(
+      `UPDATE group_members
+       SET member_role = $1
+       WHERE group_id = $2 AND user_id = $3`,
+      [newRole, groupId, userId]
+    );
+
+    await client.query(
+      `UPDATE conversation_members
+       SET member_role = $1
+       WHERE conversation_id = $2 AND user_id = $3`,
+      [newRole, group.conversation_id, userId]
+    );
+
+    const updatedMembers = await client.query(
+      `SELECT user_id FROM group_members WHERE group_id = $1`,
+      [groupId]
+    );
+
+    const groupUpdateTargets = updatedMembers.rows.map(
+      member => `user:${member.user_id}`
+    );
+
+    await client.query('COMMIT');
+
+    io.to(groupUpdateTargets).emit('group:updated', {
+      id: groupId,
+      action: 'role_updated'
+    });
+
+    res.json({
+      success: true,
+      message: newRole === 'admin'
+        ? 'Anggota berhasil dijadikan admin.'
+        : 'Admin berhasil diturunkan menjadi anggota.',
+      userId,
+      role: newRole
+    });
+  } catch (error) {
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    next(error);
+  } finally {
+    if (client) client.release();
+  }
+});
+
+
+
+// GROUPS: TRANSFER OWNER
+app.patch('/api/groups/:id/owner', authenticate, chatLimiter, async (req, res, next) => {
+  const groupId = req.params.id;
+  const newOwnerId = req.body.userId;
+
+  if (!validUUID(groupId) || !validUUID(newOwnerId)) {
+    return res.status(400).json({ error: 'ID grup atau calon owner tidak valid.' });
+  }
+
+  if (newOwnerId === req.user.id) {
+    return res.status(400).json({ error: 'Kamu sudah menjadi owner grup ini.' });
+  }
+
+  let client;
+
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    const group = await lockAndRefreshGroup(client, groupId);
+
+    if (!group) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Grup tidak ditemukan.' });
+    }
+
+    if (group.owner_id !== req.user.id) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Hanya owner saat ini yang dapat mentransfer kepemilikan.' });
+    }
+
+    // Satu akun hanya boleh memiliki satu grup,
+    // termasuk grup yang sudah soft-deleted.
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext('alfath-global-owner:' || $1))`,
+      [newOwnerId]
+    );
+
+    const existingOwnership = await client.query(
+      `SELECT id
+       FROM groups
+       WHERE owner_id = $1 AND id <> $2
+       LIMIT 1`,
+      [newOwnerId, groupId]
+    );
+
+    if (existingOwnership.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: 'Calon owner sudah memiliki grup lain dan tidak dapat menerima kepemilikan.'
+      });
+    }
+
+    const target = await client.query(
+      `SELECT member_role AS role
+       FROM group_members
+       WHERE group_id = $1 AND user_id = $2
+       FOR UPDATE`,
+      [groupId, newOwnerId]
+    );
+
+    if (!target.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Calon owner harus menjadi anggota aktif grup.' });
+    }
+
+    if (target.rows[0].role === 'owner') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Pengguna tersebut sudah menjadi owner.' });
+    }
+
+    // Owner lama menjadi admin.
+    await client.query(
+      `UPDATE group_members
+       SET member_role = 'admin'
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, req.user.id]
+    );
+
+    // Calon owner menjadi owner.
+    await client.query(
+      `UPDATE group_members
+       SET member_role = 'owner'
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, newOwnerId]
+    );
+
+    await client.query(
+      `UPDATE conversation_members
+       SET member_role = 'admin'
+       WHERE conversation_id = $1 AND user_id = $2`,
+      [group.conversation_id, req.user.id]
+    );
+
+    await client.query(
+      `UPDATE conversation_members
+       SET member_role = 'owner'
+       WHERE conversation_id = $1 AND user_id = $2`,
+      [group.conversation_id, newOwnerId]
+    );
+
+    await client.query(
+      `UPDATE groups
+       SET owner_id = $1
+       WHERE id = $2`,
+      [newOwnerId, groupId]
+    );
+
+    const updatedMembers = await client.query(
+      `SELECT user_id FROM group_members WHERE group_id = $1`,
+      [groupId]
+    );
+
+    const groupUpdateTargets = updatedMembers.rows.map(
+      member => `user:${member.user_id}`
+    );
+
+    await client.query('COMMIT');
+
+    io.to(groupUpdateTargets).emit('group:updated', {
+      id: groupId,
+      action: 'owner_transferred'
+    });
+
+    return res.json({
+      success: true,
+      message: 'Kepemilikan grup berhasil ditransfer.',
+      previousOwnerId: req.user.id,
+      ownerId: newOwnerId
+    });
+  } catch (error) {
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    next(error);
+  } finally {
+    if (client) client.release();
+  }
+});
+
+// GROUPS: LEAVE GROUP
+app.post('/api/groups/:id/leave', authenticate, chatLimiter, async (req, res, next) => {
+  const groupId = req.params.id;
+
+  if (!validUUID(groupId)) {
+    return res.status(400).json({ error: 'ID grup tidak valid.' });
+  }
+
+  let client;
+  let conversationId = null;
+
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    const group = await lockAndRefreshGroup(client, groupId);
+
+    if (!group) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Grup tidak ditemukan.' });
+    }
+
+    const membership = await client.query(
+      `SELECT member_role AS role FROM group_members
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, req.user.id]
+    );
+
+    if (!membership.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Kamu bukan anggota grup ini.' });
+    }
+
+    if (membership.rows[0].role === 'owner') {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        error: 'Owner tidak dapat keluar sebelum kepemilikan grup ditransfer.'
+      });
+    }
+
+    conversationId = group.conversation_id;
+
+    await client.query(
+      `DELETE FROM group_members
+       WHERE group_id = $1 AND user_id = $2`,
+      [groupId, req.user.id]
+    );
+
+    await client.query(
+      `DELETE FROM conversation_members
+       WHERE conversation_id = $1 AND user_id = $2`,
+      [conversationId, req.user.id]
+    );
+
+    const updatedMembers = await client.query(
+      `SELECT user_id FROM group_members WHERE group_id = $1`,
+      [groupId]
+    );
+
+    const groupUpdateTargets = updatedMembers.rows.map(
+      member => `user:${member.user_id}`
+    );
+
+    await client.query('COMMIT');
+
+    io.in(`user:${req.user.id}`).socketsLeave(`conversation:${conversationId}`);
+
+    io.to(groupUpdateTargets).emit('group:updated', {
+      id: groupId,
+      action: 'member_left'
+    });
+
+    res.json({
+      success: true,
+      message: 'Berhasil keluar dari grup.'
+    });
+  } catch (error) {
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    next(error);
+  } finally {
+    if (client) client.release();
+  }
+});
+
+
+// GROUPS: UPDATE NAME, DESCRIPTION, AND AVATAR
+app.patch(
+  '/api/groups/:id',
+  authenticate,
+  chatLimiter,
+  groupAvatarUpload.single('avatar'),
+  async (req, res, next) => {
+    const groupId = req.params.id;
+    let client;
+    let uploadedPath = null;
+    let committed = false;
+
+    if (!validUUID(groupId)) {
+      return res.status(400).json({ error: 'ID grup tidak valid.' });
+    }
+
+    try {
+      const body = req.body || {};
+      const hasName = Object.prototype.hasOwnProperty.call(body, 'name');
+      const hasDescription = Object.prototype.hasOwnProperty.call(body, 'description');
+
+      if (!hasName && !hasDescription && !req.file) {
+        return res.status(400).json({ error: 'Tidak ada perubahan yang dikirim.' });
+      }
+
+      const name = hasName ? String(body.name).trim() : null;
+      const description = hasDescription ? String(body.description).trim() : null;
+
+      if (hasName && (!name || name.length > 60)) {
+        return res.status(400).json({ error: 'Nama grup harus 1-60 karakter.' });
+      }
+
+      if (hasDescription && description.length > 200) {
+        return res.status(400).json({ error: 'Deskripsi maksimal 200 karakter.' });
+      }
+
+      let newAvatarUrl = null;
+      if (req.file) {
+        const mime = String(req.file.mimetype || '').split(';')[0].toLowerCase();
+
+        if (!matchesMediaSignature(req.file.buffer, mime)) {
+          return res.status(415).json({
+            error: 'Isi foto tidak cocok dengan MIME type yang dikirim.'
+          });
+        }
+
+        const ext = ({
+          'image/jpeg': '.jpg',
+          'image/png': '.png',
+          'image/webp': '.webp',
+          'image/gif': '.gif'
+        })[mime];
+
+        if (!ext) {
+          return res.status(400).json({ error: 'Format foto tidak didukung.' });
+        }
+
+        const filename = `${crypto.randomUUID()}${ext}`;
+        uploadedPath = path.join(uploadDir, filename);
+
+        await fs.promises.writeFile(
+          uploadedPath,
+          req.file.buffer,
+          { flag: 'wx' }
+        );
+
+        newAvatarUrl =
+          `${(process.env.PUBLIC_API_URL || 'https://alfath-global.kiospanel.my.id').replace(/\/+$/, '')}/uploads/${filename}`;
+      }
+
+      client = await pool.connect();
+      await client.query('BEGIN');
+
+      const group = await lockAndRefreshGroup(client, groupId);
+
+      if (!group) {
+        await client.query('ROLLBACK');
+        if (uploadedPath) {
+          await fs.promises.unlink(uploadedPath).catch(() => {});
+          uploadedPath = null;
+        }
+        return res.status(404).json({ error: 'Grup tidak ditemukan.' });
+      }
+
+      const actor = await client.query(
+        `SELECT member_role AS role FROM group_members
+         WHERE group_id = $1 AND user_id = $2`,
+        [groupId, req.user.id]
+      );
+
+      if (!actor.rows.length || !['owner', 'admin'].includes(actor.rows[0].role)) {
+        await client.query('ROLLBACK');
+        if (uploadedPath) {
+          await fs.promises.unlink(uploadedPath).catch(() => {});
+          uploadedPath = null;
+        }
+        return res.status(403).json({
+          error: 'Hanya owner atau admin yang dapat mengedit grup.'
+        });
+      }
+
+      const updated = await client.query(
+        `UPDATE groups
+         SET name = COALESCE($1, name),
+             description = COALESCE($2, description),
+             avatar_url = COALESCE($3, avatar_url)
+         WHERE id = $4
+         RETURNING id, name, description, avatar_url, owner_id, conversation_id`,
+        [name, description, newAvatarUrl, groupId]
+      );
+
+      const members = await client.query(
+        `SELECT user_id FROM group_members WHERE group_id = $1`,
+        [groupId]
+      );
+
+      await client.query('COMMIT');
+      committed = true;
+
+      const updatedGroup = updated.rows[0];
+      const updatePayload = {
+        id: updatedGroup.id,
+        name: updatedGroup.name,
+        description: updatedGroup.description,
+        avatar_url: updatedGroup.avatar_url
+      };
+
+      const groupUpdateTargets = [
+        `conversation:${group.conversation_id}`,
+        ...members.rows.map(member => `user:${member.user_id}`)
+      ];
+
+      io.to(groupUpdateTargets)
+        .emit('group:updated', updatePayload);
+
+      // Hapus avatar lama hanya setelah database berhasil diperbarui.
+      if (newAvatarUrl && group.avatar_url) {
+        try {
+          const parsed = new URL(group.avatar_url);
+          const match = parsed.pathname.match(
+            /^\/uploads\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp|gif))$/i
+          );
+
+          if (match) {
+            await fs.promises.unlink(path.join(uploadDir, match[1])).catch(error => {
+              if (error.code !== 'ENOENT') {
+                console.error('Gagal menghapus avatar grup lama:', error.message);
+              }
+            });
+          }
+        } catch (error) {
+          console.error('URL avatar grup lama tidak valid:', error.message);
+        }
+      }
+
+      res.json({
+        success: true,
+        group: updatedGroup
+      });
+    } catch (error) {
+      if (client && !committed) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+
+      if (uploadedPath && !committed) {
+        await fs.promises.unlink(uploadedPath).catch(() => {});
+      }
+
+      next(error);
+    } finally {
+      if (client) client.release();
+    }
+  }
+);
 
 // LOGOUT
 
@@ -864,6 +2266,44 @@ function clearCall(call, notifyEvent = null, extra = {}) {
   }
 }
 
+// Broadcast pesan baru ke anggota percakapan dan semua perangkat pengirim.
+async function publishConversationMessage(messageId, conversationId) {
+  try {
+    const result = await pool.query(
+      `SELECT
+         m.id,
+         m.conversation_id,
+         m.sender_id,
+         m.body,
+         m.message_type,
+         m.attachment_url,
+         m.attachment_type,
+         m.created_at,
+         m.edited_at,
+         u.username AS sender_username,
+         p.display_name AS sender_display_name,
+         p.avatar_url AS sender_avatar_url
+       FROM messages m
+       JOIN users u ON u.id = m.sender_id
+       LEFT JOIN user_profiles p ON p.user_id = u.id
+       WHERE m.id = $1
+         AND m.conversation_id = $2
+         AND m.deleted_at IS NULL`,
+      [messageId, conversationId]
+    );
+
+    if (result.rows.length) {
+      const message = result.rows[0];
+
+      io.to(`conversation:${conversationId}`)
+        .to(`user:${message.sender_id}`)
+        .emit('message:new', message);
+    }
+  } catch (error) {
+    console.error('Gagal broadcast pesan:', error.message);
+  }
+}
+
 io.on('connection', socket => {
   const uid = socket.user.id;
 
@@ -875,6 +2315,42 @@ io.on('connection', socket => {
 
   onlineUsers.get(uid).add(socket.id);
   socket.join(`user:${uid}`);
+  // Hanya izinkan room percakapan yang terakhir diminta socket.
+  let activeConversationId = null;
+
+  socket.on('conversation:join', async conversationId => {
+    if (!validUUID(conversationId)) return;
+
+    activeConversationId = conversationId;
+
+    try {
+      const membership = await pool.query(
+        `SELECT 1
+         FROM conversation_members
+         WHERE conversation_id = $1 AND user_id = $2`,
+        [conversationId, uid]
+      );
+
+      // Abaikan hasil query lama jika pengguna sudah berpindah room.
+      if (activeConversationId !== conversationId) return;
+
+      if (membership.rows.length) {
+        await socket.join(`conversation:${conversationId}`);
+      }
+    } catch (error) {
+      console.error('Gagal join room percakapan:', error.message);
+    }
+  });
+
+  socket.on('conversation:leave', conversationId => {
+    if (!validUUID(conversationId)) return;
+
+    if (activeConversationId === conversationId) {
+      activeConversationId = null;
+    }
+
+    socket.leave(`conversation:${conversationId}`);
+  });
 
   socket.on('call:invite', payload => {
     const { to, mode, callId } = payload || {};
