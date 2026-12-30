@@ -2316,10 +2316,7 @@ function App() {
 }
 
 function Avatar({ name, image, big = false }) {
-  const [imageFailed, setImageFailed] = useState(false);
-  useEffect(() => {
-    setImageFailed(false);
-  }, [image]);
+  const [failedImage, setFailedImage] = useState(null);
 
   const initial = (name || 'A').charAt(0).toUpperCase();
 
@@ -2328,8 +2325,9 @@ function Avatar({ name, image, big = false }) {
       className={big ? 'avatar big' : 'avatar'}
       style={{ overflow: 'hidden', flexShrink: 0 }}
     >
-      {image && !imageFailed ? (
+      {image && image !== failedImage ? (
         <img
+          key={image}
           src={image}
           alt={name || 'Foto profil'}
           style={{
@@ -2337,7 +2335,7 @@ function Avatar({ name, image, big = false }) {
             height: '100%',
             objectFit: 'cover'
           }}
-          onError={() => setImageFailed(true)}
+          onError={() => setFailedImage(image)}
         />
       ) : (
         initial
