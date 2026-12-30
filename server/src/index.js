@@ -1318,7 +1318,7 @@ app.get('/api/groups', authenticate, chatLimiter, async (req, res, next) => {
          g.message_count,
          g.cooldown_until,
          COUNT(gm.user_id)::int AS member_count,
-         mine.role AS my_role,
+         mine.member_role AS my_role,
          latest.body AS last_message,
          latest.message_type AS last_message_type,
          latest.created_at AS last_message_at
@@ -1335,7 +1335,7 @@ app.get('/api/groups', authenticate, chatLimiter, async (req, res, next) => {
          LIMIT 1
        ) latest ON TRUE
        WHERE g.deleted_at IS NULL
-       GROUP BY g.id, mine.role, latest.body,
+       GROUP BY g.id, mine.member_role, latest.body,
                 latest.message_type, latest.created_at
        ORDER BY g.created_at DESC`,
       [req.user.id]
