@@ -1954,7 +1954,7 @@ app.patch('/api/groups/:id/status', authenticate, chatLimiter, async (req, res, 
     const updated = await client.query(
       `UPDATE groups
        SET closed_at = CASE WHEN $1 THEN COALESCE(closed_at, NOW()) ELSE NULL END,
-           closed_by = CASE WHEN $1 THEN $2 ELSE NULL END
+           closed_by = CASE WHEN $1 THEN $2::uuid ELSE NULL::uuid END
        WHERE id = $3
        RETURNING closed_at, closed_by`,
       [closed, req.user.id, groupId]
