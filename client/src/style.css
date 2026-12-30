@@ -61,3 +61,19 @@
 
 .group-action-feedback{align-self:center;max-width:95%;padding:8px 12px;background:#e4f5ec;color:#08796b;border-radius:10px;font-size:12px;text-align:center}
 .dark .group-action-feedback{background:#1e3b32;color:#b3e8d0}
+
+
+/* Avatar image rendering fix */
+.avatar {
+  overflow: hidden;
+}
+
+.avatar img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 100%;
+  min-height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+}
