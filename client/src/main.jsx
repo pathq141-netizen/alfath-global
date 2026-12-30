@@ -763,6 +763,7 @@ function App() {
 
     try {
       const data = await apiRequest(`/api/groups/${groupId}`, {
+        cache: 'no-store',
         headers: { Authorization: `Bearer ${token}` }
       });
       const detail = data.group;
