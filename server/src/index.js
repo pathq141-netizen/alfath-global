@@ -2175,6 +2175,7 @@ app.patch(
     let client;
     let uploadedPath = null;
     let committed = false;
+    let commitAttempted = false;
 
     if (!validUUID(groupId)) {
       return res.status(400).json({ error: 'ID grup tidak valid.' });
@@ -2229,6 +2230,7 @@ app.patch(
           req.file.buffer,
           { flag: 'wx' }
         );
+        console.log('[Avatar] file ditulis:', filename, 'grup', groupId);
 
         newAvatarUrl =
           `${(process.env.PUBLIC_API_URL || 'https://alfath-global.kiospanel.my.id').replace(/\/+$/, '')}/uploads/${filename}`;
@@ -2280,6 +2282,7 @@ app.patch(
         [groupId]
       );
 
+      commitAttempted = true;
       await client.query('COMMIT');
       committed = true;
 
@@ -2308,6 +2311,7 @@ app.patch(
           );
 
           if (match) {
+            console.log('[Avatar] menghapus avatar lama:', match[1], 'grup', groupId);
             await fs.promises.unlink(path.join(uploadDir, match[1])).catch(error => {
               if (error.code !== 'ENOENT') {
                 console.error('Gagal menghapus avatar grup lama:', error.message);
@@ -2328,8 +2332,11 @@ app.patch(
         await client.query('ROLLBACK').catch(() => {});
       }
 
-      if (uploadedPath && !committed) {
+      if (uploadedPath && !commitAttempted) {
         await fs.promises.unlink(uploadedPath).catch(() => {});
+      } else if (uploadedPath && !committed) {
+        console.warn('[Avatar] hasil COMMIT tidak pasti, file dipertahankan:',
+          path.basename(uploadedPath), 'grup', groupId);
       }
 
       next(error);
