@@ -90,6 +90,33 @@ const pool = new Pool({
   connectionTimeoutMillis: 10000
 });
 
+// FOTO GRUP: disimpan di PostgreSQL agar tidak bergantung pada folder uploads.
+pool.query(
+  `CREATE TABLE IF NOT EXISTS group_avatars (
+     group_id UUID PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+     filename TEXT NOT NULL UNIQUE,
+     mime_type TEXT NOT NULL,
+     data BYTEA NOT NULL
+   )`
+).catch(error => console.error('Gagal menyiapkan tabel group_avatars:', error.message));
+
+app.get('/group-avatars/:filename', async (req, res, next) => {
+  try {
+    const result = await pool.query(
+      'SELECT mime_type, data FROM group_avatars WHERE filename = $1',
+      [req.params.filename]
+    );
+    if (!result.rows.length) {
+      return res.status(404).json({ error: 'Foto grup tidak ditemukan.' });
+    }
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.type(result.rows[0].mime_type).send(result.rows[0].data);
+  } catch (error) {
+    next(error);
+  }
+});
+
 // RATE LIMITERS
 
 const loginLimiter = rateLimit({
@@ -2202,6 +2229,7 @@ app.patch(
       }
 
       let newAvatarUrl = null;
+      let newAvatar = null;
       if (req.file) {
         const mime = String(req.file.mimetype || '').split(';')[0].toLowerCase();
 
@@ -2223,17 +2251,9 @@ app.patch(
         }
 
         const filename = `${crypto.randomUUID()}${ext}`;
-        uploadedPath = path.join(uploadDir, filename);
-
-        await fs.promises.writeFile(
-          uploadedPath,
-          req.file.buffer,
-          { flag: 'wx' }
-        );
-        console.log('[Avatar] file ditulis:', filename, 'grup', groupId);
-
+        newAvatar = { filename, mime, data: req.file.buffer };
         newAvatarUrl =
-          `${(process.env.PUBLIC_API_URL || 'https://alfath-global.kiospanel.my.id').replace(/\/+$/, '')}/uploads/${filename}`;
+          `${(process.env.PUBLIC_API_URL || 'https://alfath-global.kiospanel.my.id').replace(/\/+$/, '')}/group-avatars/${filename}`;
       }
 
       client = await pool.connect();
@@ -2276,6 +2296,18 @@ app.patch(
          RETURNING id, name, description, avatar_url, owner_id, conversation_id`,
         [name, description, newAvatarUrl, groupId]
       );
+
+      if (newAvatar) {
+        await client.query(
+          `INSERT INTO group_avatars (group_id, filename, mime_type, data)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (group_id) DO UPDATE
+           SET filename = EXCLUDED.filename,
+               mime_type = EXCLUDED.mime_type,
+               data = EXCLUDED.data`,
+          [groupId, newAvatar.filename, newAvatar.mime, newAvatar.data]
+        );
+      }
 
       const members = await client.query(
         `SELECT user_id FROM group_members WHERE group_id = $1`,
