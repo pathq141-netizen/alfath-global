@@ -2318,6 +2318,10 @@ function App() {
 function Avatar({ name, image, big = false }) {
   const [failedImage, setFailedImage] = useState(null);
 
+  useEffect(() => {
+    setFailedImage(null);
+  }, [image]);
+
   const initial = (name || 'A').charAt(0).toUpperCase();
 
   return (
@@ -2335,7 +2339,11 @@ function Avatar({ name, image, big = false }) {
             height: '100%',
             objectFit: 'cover'
           }}
-          onError={() => setFailedImage(image)}
+          onLoad={() => console.info('[Avatar] gambar berhasil dimuat:', image)}
+          onError={() => {
+            console.warn('[Avatar] gagal memuat gambar:', image);
+            setFailedImage(image);
+          }}
         />
       ) : (
         initial
